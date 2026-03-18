@@ -291,9 +291,6 @@ grep "CREATE" logs/filemon.log
 - **Advanced Filtering**: Regex-based event filtering
 - **Metrics Export**: Prometheus metrics integration
 
-## 📈 Resume-Ready Description
-
-**FileMon** is a production-quality Linux CLI tool demonstrating advanced systems programming capabilities. Built in C99 with a focus on kernel-user space interaction, it implements real-time file monitoring using the Linux inotify API, multi-threaded architecture with thread-safe logging, low-level file system operations for backup/recovery, and comprehensive signal handling for graceful shutdown. The project showcases expertise in memory management, POSIX threading, system call programming, and defensive programming practices. Features include recursive directory monitoring, automatic backup creation, daemon mode operation, and valgrind-verified memory safety. This systems-level tool demonstrates deep understanding of Linux kernel subsystems, file system internals, and concurrent programming patterns.
 
 ## 📄 License
 
