@@ -1,0 +1,46 @@
+# Build artifacts
+obj/
+*.o
+*.d
+filemon
+
+# Log files
+logs/*.log
+
+# Backup files
+backup/*
+
+# PID file
+/tmp/filemon.pid
+
+# Test artifacts
+test_monitor/
+*.tmp
+
+# Editor files
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Debug files
+*.core
+*.stackdump
+
+# Valgrind files
+*.valgrind
+
+# Cppcheck files
+cppcheck-*.xml
+
+# Coverage files
+*.gcov
+*.gcda
+*.gcno
+
+TECHNICAL_GUIDE.md
