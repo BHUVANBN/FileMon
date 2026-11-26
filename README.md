@@ -432,7 +432,9 @@ It is **not a complete backup strategy**.
   folder yourself, a huge `git checkout`) may. Tune the thresholds for your use.
 - **Very short-lived files** (created and deleted within milliseconds) may be missed.
 - **Process tracking** needs root, and only covers files written on filesystems that
-  support fanotify mount marks (all common local ones do).
+  support fanotify mount marks (all common local ones do). The program name is read from
+  `/proc` when the event is handled; a very short-lived writer (e.g. `echo text > file`)
+  may already have exited, and is then logged as `by pid 1234 (process already exited)`.
 - **Big trees need a higher watch limit**: one inotify watch per folder.
 - **Local filesystems only.** Changes made by other machines on NFS/SMB shares aren't seen.
 - **Symlinks aren't followed**; **Linux only**; one running instance per user.

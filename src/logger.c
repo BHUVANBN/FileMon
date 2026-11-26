@@ -93,7 +93,7 @@ static char *format_record(const logger_t *logger, const log_record_t *r) {
         if (r->detail) { sb_add(&b, ",\"detail\":"); sb_json_string(&b, r->detail); }
         if (r->pid > 0) sb_printf(&b, ",\"pid\":%d", (int)r->pid);
         if (r->uid >= 0) sb_printf(&b, ",\"uid\":%ld", r->uid);
-        if (r->process) { sb_add(&b, ",\"process\":"); sb_json_string(&b, r->process); }
+        if (r->process && r->process[0]) { sb_add(&b, ",\"process\":"); sb_json_string(&b, r->process); }
         sb_add(&b, "}");
     } else {
         char ts[TIMESTAMP_LEN];
@@ -103,9 +103,15 @@ static char *format_record(const logger_t *logger, const log_record_t *r) {
         if (r->backup) { sb_printf(&b, " (saved as %s", r->backup); open = true; }
         if (r->detail) { sb_printf(&b, "%s%s", open ? "; " : " (", r->detail); open = true; }
         if (r->pid > 0) {
-            sb_printf(&b, "%sby %s (pid %d", open ? "; " : " (", r->process ? r->process : "?", (int)r->pid);
-            if (r->uid >= 0) sb_printf(&b, ", uid %ld", r->uid);
-            sb_add(&b, ")");
+            if (r->process && r->process[0]) {
+                sb_printf(&b, "%sby %s (pid %d", open ? "; " : " (", r->process, (int)r->pid);
+                if (r->uid >= 0) sb_printf(&b, ", uid %ld", r->uid);
+                sb_add(&b, ")");
+            } else {
+                /* Short-lived writers (e.g. "echo > file") are often gone
+                 * before /proc can be read; the PID is all we know. */
+                sb_printf(&b, "%sby pid %d (process already exited)", open ? "; " : " (", (int)r->pid);
+            }
             open = true;
         }
         if (open) sb_add(&b, ")");

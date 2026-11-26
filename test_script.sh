@@ -98,6 +98,12 @@ cleanup() {
 trap cleanup EXIT
 
 versions_of() { "$FILEMON" list "$1" | grep -c '~'; }
+# versions FILE OP N: compare the version count *each time it is called*
+# (so it can be retried by wait_for; "$(...)" in the arguments would be
+# evaluated only once).
+versions_at_least() { [ "$(versions_of "$1")" -ge "$2" ]; }
+versions_exactly()  { [ "$(versions_of "$1")" -eq "$2" ]; }
+records_at_least()  { [ "$(find "$STORE/versions" -type f | wc -l)" -ge "$1" ]; }
 log_has()     { grep -qF -- "$1" "$LOG"; }
 objects()     { find "$STORE/objects" -type f 2>/dev/null | wc -l; }
 newest()      { "$FILEMON" list "$1" | grep '~' | tail -1 | awk '{print $NF}'; }
@@ -136,19 +142,19 @@ check "status shows the watched folder"  bash -c "'$FILEMON' status | grep -qF '
 check "second instance is refused"       bash -c "! '$FILEMON' start '$OUTSIDE' >/dev/null 2>&1"
 
 echo "hello" > "$WATCH/top.txt"
-check "file in root is backed up"        wait_for test "$(versions_of "$WATCH/top.txt")" -ge 1
+check "file in root is backed up"        wait_for versions_at_least "$WATCH/top.txt" 1
 check "  ...log shows CREATE"            log_has "CREATE     $WATCH/top.txt"
 echo "deep" > "$WATCH/existing_sub/deep.txt"
 check "file in sub-folder has its real path" wait_for log_has "$WATCH/existing_sub/deep.txt"
-check "file in sub-folder is backed up"  wait_for test "$(versions_of "$WATCH/existing_sub/deep.txt")" -ge 1
+check "file in sub-folder is backed up"  wait_for versions_at_least "$WATCH/existing_sub/deep.txt" 1
 mkdir -p "$WATCH/new/inner"; echo "fresh" > "$WATCH/new/inner/f.txt"
-check "file in a new folder tree is backed up" wait_for test "$(versions_of "$WATCH/new/inner/f.txt")" -ge 1
+check "file in a new folder tree is backed up" wait_for versions_at_least "$WATCH/new/inner/f.txt" 1
 mv "$WATCH/new" "$WATCH/renamed"; sleep 0.3
 echo "after rename" > "$WATCH/renamed/inner/g.txt"
 check "renamed folder reports its new path" wait_for log_has "$WATCH/renamed/inner/g.txt"
 mkdir -p "$OUTSIDE/incoming"; echo "moved in" > "$OUTSIDE/incoming/m.txt"
 mv "$OUTSIDE/incoming" "$WATCH/incoming"
-check "folder moved in is watched and backed up" wait_for test "$(versions_of "$WATCH/incoming/m.txt")" -ge 1
+check "folder moved in is watched and backed up" wait_for versions_at_least "$WATCH/incoming/m.txt" 1
 echo "x" > "$WATCH/ignored.swp"; sleep 0.5
 check "--exclude pattern is ignored"     bash -c "! grep -q ignored.swp '$LOG'"
 ln -s "$WATCH" "$WATCH/loop_link"; echo "alive" > "$WATCH/after_link.txt"
@@ -158,7 +164,7 @@ check "symlink loop does not hang FileMon" wait_for log_has "$WATCH/after_link.t
 info "Content-addressed, compressed, verified storage"
 obj_count=$(objects)
 echo "hello" > "$WATCH/same_as_top.txt"
-check "identical content in another file is backed up" wait_for test "$(versions_of "$WATCH/same_as_top.txt")" -ge 1
+check "identical content in another file is backed up" wait_for versions_at_least "$WATCH/same_as_top.txt" 1
 check "  ...but stored only once (de-duplication)" [ "$(objects)" -eq "$obj_count" ]
 sum=$(sha256sum "$WATCH/top.txt" | cut -c1-64)
 obj=$(find "$STORE/objects" -name "${sum:2}*" | head -1)
@@ -170,9 +176,9 @@ before=$(versions_of "$WATCH/top.txt")
 echo "hello" > "$WATCH/top.txt"; sleep 0.5; wait_idle
 check "saving identical content adds no version" [ "$(versions_of "$WATCH/top.txt")" -eq "$before" ]
 for i in 1 2 3 4 5; do echo "version $i" > "$WATCH/top.txt"; sleep 0.2; done
-check "--keep 3 limits versions per file" wait_for test "$(versions_of "$WATCH/top.txt")" -eq 3
+check "--keep 3 limits versions per file" wait_for versions_exactly "$WATCH/top.txt" 3
 dd if=/dev/urandom of="$WATCH/big.bin" bs=1M count=8 status=none
-wait_for test "$(versions_of "$WATCH/big.bin")" -ge 1; wait_idle
+wait_for versions_at_least "$WATCH/big.bin" 1; wait_idle
 check "a big file written in many chunks is backed up once" [ "$(versions_of "$WATCH/big.bin")" -eq 1 ]
 check "verify reports everything OK"   quiet "$FILEMON" verify
 check "stats shows a summary"          bash -c "'$FILEMON' stats | grep -q 'Files protected'"
@@ -195,7 +201,7 @@ check "recover --to <folder> works"    bash -c "'$FILEMON' recover '$latest' --t
 check "path traversal in a backup name is rejected" bash -c "! '$FILEMON' recover '../../etc/passwd' >/dev/null 2>&1"
 check "unknown backup name is rejected" bash -c "! '$FILEMON' recover 'x~0123456789abcdef~20260101T000000.000000Z' >/dev/null 2>&1"
 chmod 700 "$WATCH/existing_sub/deep.txt"; echo "deep v2" > "$WATCH/existing_sub/deep.txt"
-wait_for test "$(versions_of "$WATCH/existing_sub/deep.txt")" -ge 2
+wait_for versions_at_least "$WATCH/existing_sub/deep.txt" 2
 deep=$(newest "$WATCH/existing_sub/deep.txt")
 rm -rf "$WATCH/existing_sub"; sleep 0.3
 check "recover recreates a deleted folder" bash -c "'$FILEMON' recover '$deep' >/dev/null && test -f '$WATCH/existing_sub/deep.txt'"
@@ -280,7 +286,7 @@ alert_command = echo "\$FILEMON_ALERT" > '$MARK'
 EOF
 check "FileMon starts with alerts" start_fg -c "$XDG_CONFIG_HOME/alert.conf" "$V"
 for i in $(seq 1 6); do yes "plain text document number $i" | head -c 4000 > "$V/doc$i.txt"; done
-check "documents are backed up"        wait_for test "$(find "$STORE/versions" -type f | wc -l)" -ge 6
+check "documents are backed up"        wait_for records_at_least 6
 for i in $(seq 1 6); do head -c 4000 /dev/urandom > "$V/doc$i.txt"; done
 check "encrypted-looking rewrites are flagged SUSPICIOUS" wait_for log_has "SUSPICIOUS"
 check "an ALERT is raised"             wait_for log_has "ALERT"
@@ -311,9 +317,9 @@ export FILEMON_LOG_DIR="$WATCH/.filemon/logs"
 LOG="$FILEMON_LOG_DIR/filemon.log"; STORE="$FILEMON_BACKUP_DIR"
 check "start --daemon --initial-backup returns" quiet "$FILEMON" start "$WATCH" --daemon --initial-backup
 check "daemon is running"              quiet "$FILEMON" status
-check "--initial-backup saved existing files" wait_for test "$(versions_of "$WATCH/after_link.txt")" -ge 1
+check "--initial-backup saved existing files" wait_for versions_at_least "$WATCH/after_link.txt" 1
 echo "daemon" > "$WATCH/d.txt"
-check "daemon backs files up"          wait_for test "$(versions_of "$WATCH/d.txt")" -ge 1
+check "daemon backs files up"          wait_for versions_at_least "$WATCH/d.txt" 1
 wait_idle
 lines1=$(wc -l < "$LOG"); sleep 2; lines2=$(wc -l < "$LOG")
 check "own storage inside the watched folder is ignored (no loop)" [ "$lines1" -eq "$lines2" ]
@@ -328,8 +334,14 @@ if sudo -n true 2>/dev/null; then
     P="$SANDBOX/procs"; mkdir -p "$P"
     check "start --track-processes as root" sudo -n -E "$FILEMON" start "$P" --track-processes --daemon
     sleep 0.5
-    echo "who wrote me" | tee "$P/who.txt" >/dev/null
-    check "log names the program that wrote the file" wait_for sudo -n grep -q "by tee (pid" "$LOG"
+    # A writer that stays alive briefly after closing the file, so its name
+    # can still be read from /proc (see README: short-lived processes are
+    # logged by PID only).
+    python3 -c "f = open('$P/who.txt', 'w'); f.write('who wrote me'); f.close(); import time; time.sleep(3)" &
+    check "log names the program that wrote the file" wait_for sudo -n grep -q "by python3 (pid" "$LOG"
+    sh -c 'echo short-lived > "$1"' _ "$P/quick.txt"
+    check "a short-lived writer is still logged with its PID" \
+          wait_for sudo -n grep -qE "MODIFY .*quick.txt.*by .*pid [0-9]+" "$LOG"
     check "file was backed up"         wait_for bash -c "sudo -n -E '$FILEMON' list '$P/who.txt' | grep -q '~'"
     check "root daemon stops"          quiet sudo -n -E "$FILEMON" stop
 else

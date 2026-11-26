@@ -121,6 +121,11 @@ fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_CLOSE_WRITE, AT_FDCWD, dir)
 Each event (`struct fanotify_event_metadata`) carries `pid` and an open `fd` for the file.
 FileMon turns the fd into a path with `readlink("/proc/self/fd/N")`, then closes it, and
 reads the program name from `/proc/<pid>/comm` and the user from `/proc/<pid>/status`.
+Notification-mode fanotify only hands over the PID, so a writer that exits immediately
+after closing the file (`echo text > file`) can be gone before `/proc` is read; it is then
+logged as `by pid N (process already exited)`. Getting a guaranteed name would need
+*permission* events, which block every program on the filesystem until FileMon answers,
+too risky for a backup tool.
 
 A mount mark reports the *whole filesystem*, so FileMon keeps only events for files whose
 parent folder is in its watch table (this also applies the exclusions). With tracking on,

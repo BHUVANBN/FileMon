@@ -19,7 +19,7 @@ typedef struct {
     char path[MAX_PATH_LEN];
     pid_t pid;
     long uid;                    /* -1 if the process already exited */
-    char comm[64];               /* program name, "?" if unknown */
+    char comm[64];               /* program name, "" if it already exited */
 } proc_event_t;
 
 typedef struct {

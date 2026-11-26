@@ -40,7 +40,7 @@ static void read_comm(pid_t pid, char *out, size_t len) {
     snprintf(p, sizeof(p), "/proc/%d/comm", (int)pid);
     FILE *f = fopen(p, "re");
     if (f == NULL || fgets(out, (int)len, f) == NULL) {
-        snprintf(out, len, "?");
+        out[0] = '\0'; /* the process has already exited */
     } else {
         out[strcspn(out, "\n")] = '\0';
     }
