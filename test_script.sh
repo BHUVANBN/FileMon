@@ -20,7 +20,21 @@ PASSED=0
 FAILED=0
 
 pass() { echo -e "${GREEN}[PASS]${NC} $1"; PASSED=$((PASSED + 1)); }
-fail() { echo -e "${RED}[FAIL]${NC} $1"; FAILED=$((FAILED + 1)); }
+fail() {
+    echo -e "${RED}[FAIL]${NC} $1"
+    FAILED=$((FAILED + 1))
+    # On GitHub Actions, also report the failure as a (publicly visible)
+    # annotation, with the end of FileMon's log for context.
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        local ctx=""
+        if [ -n "${LOG:-}" ]; then
+            ctx=$( { cat "$LOG" 2>/dev/null || sudo -n cat "$LOG" 2>/dev/null; } | tail -n 6)
+        fi
+        [ -f "${SANDBOX:-}/fg.out" ] && ctx="$ctx"$'\n'"--- fg.out:"$'\n'"$(tail -n 4 "$SANDBOX/fg.out")"
+        ctx=${ctx//'%'/'%25'}; ctx=${ctx//$'\n'/'%0A'}; ctx=${ctx//$'\r'/}
+        echo "::error title=FAIL: $1::$ctx"
+    fi
+}
 info() { echo -e "${YELLOW}[INFO]${NC} $1"; }
 quiet() { "$@" >/dev/null 2>&1; }
 
