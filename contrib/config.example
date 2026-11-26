@@ -1,0 +1,67 @@
+# FileMon configuration file
+#
+# Copy to ~/.config/filemon/config and edit. Lines starting with # are comments.
+# Format: key = value (comments go on their own line).
+# Command-line options override these values.
+# Show the settings actually in effect with:  filemon config
+
+# ---------------------------------------------------------------- What to watch
+# One line per folder. Used by "filemon start" when no folder is given.
+watch = ~/Documents
+# watch = ~/code
+
+# Ignore files and folders whose NAME matches (shell patterns, one per line).
+exclude = .git
+exclude = node_modules
+exclude = __pycache__
+exclude = *.swp
+exclude = *.tmp
+exclude = *~
+exclude = .~lock.*
+
+# Back up every existing file when FileMon starts (otherwise a file is first
+# backed up the next time it is saved).
+initial_backup = no
+
+# Record which program changed each file (needs root; uses fanotify).
+track_processes = no
+
+# ---------------------------------------------------------------------- Backups
+# Where backups are stored. Put this on another disk if you can.
+# backup_dir = ~/.local/state/filemon/backup
+
+# Versions kept per file (0 = unlimited) and maximum age in days (0 = forever).
+# The newest version of a file is never deleted.
+keep = 10
+keep_days = 0
+
+# gzip-compress stored content.
+compress = yes
+
+# Files larger than this are not backed up (K, M, G suffixes; 0 = no limit).
+max_file_size = 1G
+
+# -------------------------------------------------------------------------- Log
+# log_dir = ~/.local/state/filemon/logs
+# text or json
+log_format = text
+# rotate the log at this size (0 = never), keeping log_keep old files
+log_max_size = 10M
+log_keep = 5
+
+# ----------------------------------------------------------------------- Alerts
+# Raise an alert when, within alert_window seconds,
+#   - alert_mass_changes files are modified, renamed or deleted, or
+#   - alert_encrypted_files files are rewritten with encrypted-looking content.
+# While an alert is active (for alert_hold hours, or until "filemon clear-alert")
+# old versions are NOT cleaned up, so good copies survive an attack.
+alerts = yes
+alert_window = 60
+alert_mass_changes = 500
+alert_encrypted_files = 10
+alert_hold = 24
+
+# Command run (through /bin/sh) when an alert fires. $FILEMON_ALERT holds the
+# reason and $FILEMON_ALERT_PATH the file that triggered it. Examples:
+# alert_command = notify-send -u critical "FileMon alert" "$FILEMON_ALERT"
+# alert_command = echo "$FILEMON_ALERT" | mail -s "FileMon alert on $(hostname)" you@example.com

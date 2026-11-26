@@ -1,9 +1,11 @@
 # FileMon Makefile
 # Real-time File Monitoring and Recovery System
 
-CC = gcc
-CFLAGS = -std=c99 -Wall -Wextra -Werror -pedantic -O2 -g
+CC ?= gcc
+CFLAGS = -std=c11 -Wall -Wextra -Werror -pedantic -O2 -g
 LDFLAGS = -pthread
+LDLIBS = -lz -lm
+PREFIX ?= /usr/local
 TARGET = filemon
 SRCDIR = src
 OBJDIR = obj
@@ -20,7 +22,7 @@ $(OBJDIR):
 
 # Build the main executable
 $(TARGET): $(OBJECTS) | $(OBJDIR)
-	$(CC) $(OBJECTS) -o $@ $(LDFLAGS)
+	$(CC) $(OBJECTS) -o $@ $(LDFLAGS) $(LDLIBS)
 	@echo "Built $(TARGET) successfully"
 
 # Compile source files
@@ -37,13 +39,18 @@ clean:
 
 # Install (optional)
 install: $(TARGET)
-	cp $(TARGET) /usr/local/bin/
-	@echo "Installed $(TARGET) to /usr/local/bin/"
+	install -D -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
+	install -D -m 644 docs/filemon.1 $(DESTDIR)$(PREFIX)/share/man/man1/filemon.1
+	install -D -m 644 contrib/config.example $(DESTDIR)$(PREFIX)/share/doc/filemon/config.example
+	install -D -m 644 contrib/filemon.service $(DESTDIR)$(PREFIX)/share/doc/filemon/filemon.service
+	install -D -m 644 contrib/filemon-system.service $(DESTDIR)$(PREFIX)/share/doc/filemon/filemon-system.service
+	@echo "Installed $(TARGET) to $(DESTDIR)$(PREFIX)/bin/ (man page and examples under $(PREFIX)/share)"
 
 # Uninstall (optional)
 uninstall:
-	rm -f /usr/local/bin/$(TARGET)
-	@echo "Uninstalled $(TARGET) from /usr/local/bin/"
+	rm -f $(DESTDIR)$(PREFIX)/bin/$(TARGET) $(DESTDIR)$(PREFIX)/share/man/man1/filemon.1
+	rm -rf $(DESTDIR)$(PREFIX)/share/doc/filemon
+	@echo "Uninstalled $(TARGET) from $(DESTDIR)$(PREFIX)/bin/"
 
 # Run tests
 test: $(TARGET)
@@ -58,7 +65,7 @@ memcheck: $(TARGET)
 # Static analysis with cppcheck
 static-analysis:
 	@echo "Running static analysis with cppcheck..."
-	cppcheck --enable=all --std=c99 $(SRCDIR)/
+	cppcheck --error-exitcode=1 --enable=warning,performance,portability --std=c11 --inline-suppr --quiet $(SRCDIR)/
 
 # Format code with clang-format
 format:
@@ -69,13 +76,24 @@ format:
 debug: CFLAGS += -DDEBUG -O0
 debug: $(TARGET)
 
+# AddressSanitizer + UndefinedBehaviorSanitizer build (catches memory bugs)
+asan: CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer -O1
+asan: LDFLAGS += -fsanitize=address,undefined
+asan: clean $(TARGET)
+
+# ThreadSanitizer build (catches data races between threads)
+tsan: CFLAGS += -fsanitize=thread -O1
+tsan: LDFLAGS += -fsanitize=thread
+tsan: clean $(TARGET)
+
 # Release build
 release: CFLAGS += -DNDEBUG -O3
 release: clean $(TARGET)
 
 # Check for required tools
 check-tools:
-	@which gcc > /dev/null || (echo "Error: gcc not found" && exit 1)
+	@which $(CC) > /dev/null || (echo "Error: $(CC) not found" && exit 1)
+	@echo '#include <zlib.h>' | $(CC) -E - > /dev/null 2>&1 || (echo "Error: zlib headers not found (install zlib1g-dev / zlib-devel)" && exit 1)
 	@which valgrind > /dev/null || echo "Warning: valgrind not found (needed for memcheck)"
 	@which cppcheck > /dev/null || echo "Warning: cppcheck not found (needed for static-analysis)"
 	@which clang-format > /dev/null || echo "Warning: clang-format not found (needed for format)"
@@ -86,23 +104,19 @@ help:
 	@echo "Available targets:"
 	@echo "  all              - Build the project (default)"
 	@echo "  clean            - Remove build artifacts"
-	@echo "  install          - Install to /usr/local/bin"
-	@echo "  uninstall        - Remove from /usr/local/bin"
-	@echo "  test             - Run basic tests"
+	@echo "  install          - Install binary, man page and examples (PREFIX=$(PREFIX))"
+	@echo "  uninstall        - Remove what install added"
+	@echo "  test             - Run the test suite"
 	@echo "  memcheck         - Run valgrind memory leak check"
 	@echo "  static-analysis  - Run cppcheck static analysis"
 	@echo "  format           - Format code with clang-format"
 	@echo "  debug            - Build with debug symbols"
+	@echo "  asan             - Build with Address/UB sanitizers"
+	@echo "  tsan             - Build with Thread sanitizer"
 	@echo "  release          - Build optimized release version"
 	@echo "  check-tools      - Check for required development tools"
 	@echo "  help             - Show this help message"
 
 # Phony targets
-.PHONY: all clean install uninstall test memcheck static-analysis format debug release check-tools help
+.PHONY: all clean install uninstall test memcheck static-analysis format debug asan tsan release check-tools help
 
-# Dependencies
-$(OBJDIR)/main.o: $(SRCDIR)/main.c $(SRCDIR)/watcher.h $(SRCDIR)/logger.h $(SRCDIR)/backup.h $(SRCDIR)/utils.h
-$(OBJDIR)/watcher.o: $(SRCDIR)/watcher.c $(SRCDIR)/watcher.h $(SRCDIR)/logger.h $(SRCDIR)/backup.h $(SRCDIR)/utils.h
-$(OBJDIR)/logger.o: $(SRCDIR)/logger.c $(SRCDIR)/logger.h $(SRCDIR)/utils.h
-$(OBJDIR)/backup.o: $(SRCDIR)/backup.c $(SRCDIR)/backup.h $(SRCDIR)/utils.h
-$(OBJDIR)/utils.o: $(SRCDIR)/utils.c $(SRCDIR)/utils.h

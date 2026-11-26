@@ -1,0 +1,187 @@
+.TH FILEMON 1 "November 2026" "filemon 3.0.0" "User Commands"
+.SH NAME
+filemon \- automatic versioned backups of the folders you work in
+.SH SYNOPSIS
+.B filemon
+.I command
+.RI [ arguments ]
+.RI [ options ]
+.SH DESCRIPTION
+.B filemon
+watches one or more folders with the Linux
+.BR inotify (7)
+API. Every time a file is written and closed, a copy of that version is
+stored. Deleted or overwritten files can be brought back with
+.BR "filemon recover" .
+.PP
+Stored content is named by its SHA\-256 checksum, so identical content is
+kept only once, and is gzip\-compressed. Every restore is checked against
+the checksum.
+.PP
+FileMon also watches for signs of ransomware or runaway scripts: many
+files changed in a short time, or files rewritten with encrypted\-looking
+content. When that happens it raises an alert, optionally runs a command,
+and stops cleaning up old versions so good copies survive.
+.SH COMMANDS
+.TP
+.BR start " [\fIfolder\fR...]"
+Start watching the folders, or the \fBwatch\fR entries of the config file
+if none are given. Runs in the foreground unless \fB\-\-daemon\fR is given.
+Only one instance runs per user.
+.TP
+.B stop
+Stop the running instance.
+.TP
+.B status
+Show whether FileMon is running, what it watches, where it stores data,
+and any active alert. Exit status 0 if running, 3 if not.
+.TP
+.BR list " [\fIfile\fR]"
+List all backups grouped by original file, oldest first, or only the
+versions of \fIfile\fR (which need not exist any more).
+.TP
+.BI recover " backup-name"
+Restore a version to its original location, recreating missing folders
+and the original permissions. An existing file is only replaced with
+\fB\-\-force\fR. The content is verified before anything is replaced.
+.TP
+.B stats
+Print a summary: files protected, versions, space used and saved, alerts,
+most\-changed files.
+.TP
+.B verify
+Re\-check every stored object against its checksum and every version
+against its object. Exit status 1 if problems are found.
+.TP
+.B gc
+Apply the retention settings and delete stored content that no version
+uses any more. Content younger than 10 minutes is left alone unless
+\fB\-\-now\fR is given.
+.TP
+.B clear\-alert
+Clear an active alert once you have checked your files.
+.TP
+.B config
+Print the effective configuration.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " \fIfile\fR"
+Use this config file instead of \fI~/.config/filemon/config\fR.
+.TP
+.BR \-d ", " \-\-daemon
+(start) Run in the background.
+.TP
+.BR \-k ", " \-\-keep " \fIN\fR"
+(start) Keep at most \fIN\fR versions per file; 0 = unlimited. Default 10.
+.TP
+.BI \-\-keep\-days " N"
+(start) Delete versions older than \fIN\fR days. The newest version of a
+file is always kept. Default 0 (never).
+.TP
+.BR \-e ", " \-\-exclude " \fIpattern\fR"
+(start) Ignore files and folders whose name matches the shell pattern.
+May be repeated.
+.TP
+.BR \-i ", " \-\-initial\-backup
+(start) Back up every existing file at start.
+.TP
+.B \-\-no\-compress
+(start) Store content uncompressed.
+.TP
+.B \-\-json\-log
+(start) Write the log as one JSON object per line.
+.TP
+.B \-\-track\-processes
+(start) Record which program wrote each file, using
+.BR fanotify (7).
+Requires root.
+.TP
+.BR \-t ", " \-\-to " \fIpath\fR"
+(recover) Restore to \fIpath\fR instead; if it is a folder, the file is
+placed inside it under its original name.
+.TP
+.BR \-f ", " \-\-force
+(recover) Overwrite an existing destination.
+.TP
+.B \-\-now
+(gc) Skip the 10\-minute safety period. Use only while FileMon is stopped.
+.TP
+.BR \-h ", " \-\-help
+Show help.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
+.SH CONFIGURATION
+Settings are taken from, in increasing priority: built\-in defaults, the
+config file, the environment, the command line. The config file has one
+\fBkey = value\fR per line; lines starting with \fB#\fR are comments.
+Keys:
+.BR watch ,
+.BR exclude " (both repeatable),"
+.BR backup_dir ,
+.BR log_dir ,
+.BR keep ,
+.BR keep_days ,
+.BR compress ,
+.BR max_file_size ,
+.BR initial_backup ,
+.BR track_processes ,
+.BR log_format " (text|json),"
+.BR log_max_size ,
+.BR log_keep ,
+.BR alerts ,
+.BR alert_window ,
+.BR alert_mass_changes ,
+.BR alert_encrypted_files ,
+.BR alert_hold " (hours),"
+.BR alert_command .
+Sizes accept K, M, G suffixes; booleans accept yes/no.
+A commented example is installed as
+.IR /usr/local/share/doc/filemon/config.example .
+.SH ENVIRONMENT
+.TP
+.B FILEMON_CONFIG
+Config file to read.
+.TP
+.B FILEMON_BACKUP_DIR
+Backup folder (default \fI~/.local/state/filemon/backup\fR).
+.TP
+.B FILEMON_LOG_DIR
+Log folder (default \fI~/.local/state/filemon/logs\fR).
+.TP
+.B XDG_RUNTIME_DIR
+Location of the PID/lock file.
+.TP
+.BR FILEMON_ALERT ", " FILEMON_ALERT_PATH
+Set for \fBalert_command\fR: the alert reason and the triggering file.
+.SH FILES
+.TP
+.I ~/.config/filemon/config
+Configuration.
+.TP
+.I ~/.local/state/filemon/backup/
+Backup store: \fIobjects/\fR (content), \fIversions/\fR (one record per
+version), \fIALERT\fR (present while an alert is active).
+.TP
+.I ~/.local/state/filemon/logs/filemon.log
+Event log, rotated to \fIfilemon.log.1\fR ... at \fBlog_max_size\fR.
+.SH EXIT STATUS
+0 on success, 1 on error, 3 from \fBstatus\fR when FileMon is not running.
+.SH EXAMPLES
+.nf
+filemon start ~/Documents ~/code \-\-daemon \-\-exclude node_modules
+filemon list ~/Documents/report.txt
+filemon recover 'report.txt~f90ca9d20dcd91c0~20261127T053212.741095Z'
+filemon recover 'report.txt~f90ca9d20dcd91c0~20261127T053212.741095Z' \-\-to ~/Desktop
+filemon stats
+filemon verify
+.fi
+.SH LIMITATIONS
+Linux only. Backups are on the same machine (use \fBbackup_dir\fR on
+another disk, and keep an off\-site backup). Changes made while FileMon is
+not running are not captured. inotify does not see changes made on other
+machines over network filesystems. Symlinked folders are not followed.
+.SH SEE ALSO
+.BR inotify (7),
+.BR fanotify (7),
+.BR systemd.service (5)

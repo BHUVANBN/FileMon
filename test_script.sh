@@ -1,289 +1,336 @@
-#!/bin/bash
+#!/usr/bin/env bash
+#
+# FileMon end-to-end test suite.
+#
+# Everything runs inside a throw-away temporary folder: FileMon's config,
+# backups, logs and PID file are redirected there, so your real data and any
+# FileMon you have running are never touched.
+#
+# Usage: ./test_script.sh        (or: make test)
+# The fanotify (--track-processes) test runs only if "sudo -n" works.
 
-# FileMon Test Script
-# Tests basic functionality of the FileMon system
+set -u
 
-set -e
-
-echo "=========================================="
-echo "FileMon Test Suite"
-echo "=========================================="
-
-# Colors for output
-RED='\033[0;31m'
 GREEN='\033[0;32m'
+RED='\033[0;31m'
 YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# Test directories
-TEST_DIR="./test_monitor"
-TEST_FILE="$TEST_DIR/test_file.txt"
+PASSED=0
+FAILED=0
 
-# Function to print colored output
-print_status() {
-    echo -e "${GREEN}[PASS]${NC} $1"
+pass() { echo -e "${GREEN}[PASS]${NC} $1"; PASSED=$((PASSED + 1)); }
+fail() { echo -e "${RED}[FAIL]${NC} $1"; FAILED=$((FAILED + 1)); }
+info() { echo -e "${YELLOW}[INFO]${NC} $1"; }
+quiet() { "$@" >/dev/null 2>&1; }
+
+check() { # check "description" command...
+    local desc=$1; shift
+    if "$@"; then pass "$desc"; else fail "$desc"; fi
 }
 
-print_error() {
-    echo -e "${RED}[FAIL]${NC} $1"
+wait_for() { # retry a command for up to 5 s
+    for _ in $(seq 1 50); do
+        if "$@" >/dev/null 2>&1; then return 0; fi
+        sleep 0.1
+    done
+    return 1
 }
 
-print_info() {
-    echo -e "${YELLOW}[INFO]${NC} $1"
-}
-
-# Cleanup function
-cleanup() {
-    print_info "Cleaning up test environment..."
-    
-    # Stop filemon if running
-    if ./filemon status > /dev/null 2>&1; then
-        ./filemon stop > /dev/null 2>&1 || true
-    fi
-    
-    # Remove test directory
-    rm -rf "$TEST_DIR"
-    
-    # Clean logs and backups
-    rm -rf logs/*
-    rm -rf backup/*
-    rm -f /tmp/filemon.pid
-}
-
-# Setup test environment
-setup() {
-    print_info "Setting up test environment..."
-    
-    # Build the project
-    if ! make clean > /dev/null 2>&1; then
-        print_error "Failed to clean project"
-        exit 1
-    fi
-    
-    if ! make > /dev/null 2>&1; then
-        print_error "Failed to build project"
-        exit 1
-    fi
-    
-    # Create test directory
-    mkdir -p "$TEST_DIR"
-    
-    # Ensure filemon is not running
-    if ./filemon status > /dev/null 2>&1; then
-        ./filemon stop > /dev/null 2>&1 || true
+wait_idle() { # wait (up to 60 s) until the log stops growing for 1 s
+    local prev=-1 cur
+    for _ in $(seq 1 60); do
+        cur=$(wc -l < "$LOG" 2>/dev/null || echo 0)
+        [ "$cur" -eq "$prev" ] && return 0
+        prev=$cur
         sleep 1
-    fi
+    done
+    return 1
 }
 
-# Test 1: Help command
-test_help() {
-    print_info "Testing help command..."
-    
-    if ./filemon --help > /dev/null 2>&1; then
-        print_status "Help command works"
-    else
-        print_error "Help command failed"
-        return 1
-    fi
+FILEMON="$(cd "$(dirname "$0")" && pwd)/filemon"
+SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/filemon-test.XXXXXX")"
+export XDG_CONFIG_HOME="$SANDBOX/config"     # no user config file is read
+export XDG_RUNTIME_DIR="$SANDBOX/run"
+unset FILEMON_CONFIG
+mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME"
+FG_PID=""
+
+# Each phase gets its own storage.
+use_storage() {
+    export FILEMON_BACKUP_DIR="$SANDBOX/$1/backup"
+    export FILEMON_LOG_DIR="$SANDBOX/$1/logs"
+    LOG="$FILEMON_LOG_DIR/filemon.log"
+    STORE="$FILEMON_BACKUP_DIR"
 }
 
-# Test 2: Status command when not running
-test_status_not_running() {
-    print_info "Testing status command when not running..."
-    
-    output=$(./filemon status 2>&1)
-    if echo "$output" | grep -q "FileMon is not running"; then
-        print_status "Status command works when not running"
-    else
-        print_error "Status command failed when not running"
-        return 1
-    fi
+start_fg() { # start_fg <args...>: run FileMon in the foreground in the background
+    "$FILEMON" start "$@" >"$SANDBOX/fg.out" 2>&1 &
+    FG_PID=$!
+    wait_for "$FILEMON" status
 }
 
-# Test 3: Start monitoring
-test_start_monitoring() {
-    print_info "Testing start monitoring..."
-    
-    # Start filemon in background
-    ./filemon start "$TEST_DIR" &
-    FILEMON_PID=$!
-    
-    # Give it time to start
-    sleep 2
-    
-    # Check if it's running
-    if ./filemon status > /dev/null 2>&1; then
-        print_status "FileMon started successfully"
-    else
-        print_error "FileMon failed to start"
-        return 1
-    fi
+stop_fg() {
+    "$FILEMON" stop >/dev/null 2>&1
+    [ -n "$FG_PID" ] && wait "$FG_PID" 2>/dev/null
+    FG_PID=""
 }
 
-# Test 4: File creation detection
-test_file_creation() {
-    print_info "Testing file creation detection..."
-    
-    # Create a test file
-    echo "Hello, FileMon!" > "$TEST_FILE"
-    
-    # Give it time to detect
-    sleep 1
-    
-    # Check if backup was created
-    if [ "$(ls -A backup/)" ]; then
-        print_status "File creation detected and backup created"
-    else
-        print_error "File creation not detected or backup not created"
-        return 1
-    fi
+cleanup() {
+    stop_fg
+    if [ -n "${SUDO_OK:-}" ]; then sudo -n -E "$FILEMON" stop >/dev/null 2>&1; fi
+    rm -rf "$SANDBOX" 2>/dev/null || { [ -n "${SUDO_OK:-}" ] && sudo -n rm -rf "$SANDBOX"; }
 }
-
-# Test 5: File modification detection
-test_file_modification() {
-    print_info "Testing file modification detection..."
-    
-    # Modify the test file
-    echo "Modified content" >> "$TEST_FILE"
-    
-    # Give it time to detect
-    sleep 1
-    
-    # Check log for MODIFY event
-    if grep -q "MODIFY" logs/filemon.log 2>/dev/null; then
-        print_status "File modification detected"
-    else
-        print_error "File modification not detected"
-        return 1
-    fi
-}
-
-# Test 6: File deletion detection
-test_file_deletion() {
-    print_info "Testing file deletion detection..."
-    
-    # Delete the test file
-    rm "$TEST_FILE"
-    
-    # Give it time to detect
-    sleep 1
-    
-    # Check log for DELETE event
-    if grep -q "DELETE" logs/filemon.log 2>/dev/null; then
-        print_status "File deletion detected"
-    else
-        print_error "File deletion not detected"
-        return 1
-    fi
-}
-
-# Test 7: List backups
-test_list_backups() {
-    print_info "Testing list backups command..."
-    
-    output=$(./filemon list-backups 2>&1)
-    if echo "$output" | grep -q "Available backup files"; then
-        print_status "List backups command works"
-    else
-        print_error "List backups command failed"
-        return 1
-    fi
-}
-
-# Test 8: File recovery
-test_file_recovery() {
-    print_info "Testing file recovery..."
-    
-    # Find a backup file
-    backup_file=$(ls backup/ | head -n 1)
-    
-    if [ -n "$backup_file" ]; then
-        # Recover the file
-        if ./filemon recover "$backup_file" > /dev/null 2>&1; then
-            print_status "File recovery works"
-        else
-            print_error "File recovery failed"
-            return 1
-        fi
-    else
-        print_error "No backup file found for recovery test"
-        return 1
-    fi
-}
-
-# Test 9: Stop monitoring
-test_stop_monitoring() {
-    print_info "Testing stop monitoring..."
-    
-    # Stop filemon
-    if ./filemon stop > /dev/null 2>&1; then
-        print_status "FileMon stopped successfully"
-    else
-        print_error "FileMon failed to stop"
-        return 1
-    fi
-    
-    # Give it time to stop
-    sleep 1
-    
-    # Verify it's not running
-    if ! ./filemon status > /dev/null 2>&1; then
-        print_status "FileMon verification: not running"
-    else
-        print_error "FileMon still running after stop"
-        return 1
-    fi
-}
-
-# Test 10: Error handling
-test_error_handling() {
-    print_info "Testing error handling..."
-    
-    # Test starting with invalid directory
-    if ! ./filemon start "/nonexistent/directory" > /dev/null 2>&1; then
-        print_status "Error handling works for invalid directory"
-    else
-        print_error "Error handling failed for invalid directory"
-        return 1
-    fi
-    
-    # Test recovering nonexistent file
-    if ! ./filemon recover "nonexistent_backup" > /dev/null 2>&1; then
-        print_status "Error handling works for nonexistent backup"
-    else
-        print_error "Error handling failed for nonexistent backup"
-        return 1
-    fi
-}
-
-# Main test execution
-main() {
-    echo "Starting FileMon test suite..."
-    echo ""
-    
-    # Setup
-    setup
-    
-    # Run tests
-    test_help || exit 1
-    test_status_not_running || exit 1
-    test_start_monitoring || exit 1
-    test_file_creation || exit 1
-    test_file_modification || exit 1
-    test_file_deletion || exit 1
-    test_list_backups || exit 1
-    test_file_recovery || exit 1
-    test_stop_monitoring || exit 1
-    test_error_handling || exit 1
-    
-    echo ""
-    echo "=========================================="
-    echo -e "${GREEN}All tests passed!${NC}"
-    echo "=========================================="
-}
-
-# Cleanup on exit
 trap cleanup EXIT
 
-# Run main function
-main
+versions_of() { "$FILEMON" list "$1" | grep -c '~'; }
+log_has()     { grep -qF -- "$1" "$LOG"; }
+objects()     { find "$STORE/objects" -type f 2>/dev/null | wc -l; }
+newest()      { "$FILEMON" list "$1" | grep '~' | tail -1 | awk '{print $NF}'; }
+
+echo "=========================================="
+echo " FileMon test suite"
+echo " sandbox: $SANDBOX"
+echo "=========================================="
+
+info "Building..."
+make -C "$(dirname "$FILEMON")" >/dev/null || { echo "Build failed"; exit 1; }
+
+WATCH="$SANDBOX/watched"
+OUTSIDE="$SANDBOX/outside"
+mkdir -p "$WATCH/existing_sub" "$OUTSIDE"
+use_storage main
+
+# ==========================================================================
+info "Basic commands"
+check "--help works"                     quiet "$FILEMON" --help
+check "--version works"                  quiet "$FILEMON" --version
+check "unknown command is rejected"      bash -c "! '$FILEMON' bogus >/dev/null 2>&1"
+"$FILEMON" status >/dev/null; rc=$?
+check "status exits 3 when not running"  [ "$rc" -eq 3 ]
+check "start rejects missing folder"     bash -c "! '$FILEMON' start /nonexistent/dir >/dev/null 2>&1"
+check "start without a folder or config fails clearly" \
+      bash -c "'$FILEMON' start 2>&1 | grep -q 'no folder to watch'"
+mkdir -p "$FILEMON_BACKUP_DIR"
+check "start refuses to watch its own backup folder" \
+      bash -c "! '$FILEMON' start '$FILEMON_BACKUP_DIR' >/dev/null 2>&1"
+
+# ==========================================================================
+info "Watching and backups (keep 3, exclude *.swp)"
+check "FileMon starts"                   start_fg "$WATCH" --keep 3 --exclude '*.swp'
+check "status shows the watched folder"  bash -c "'$FILEMON' status | grep -qF '$WATCH'"
+check "second instance is refused"       bash -c "! '$FILEMON' start '$OUTSIDE' >/dev/null 2>&1"
+
+echo "hello" > "$WATCH/top.txt"
+check "file in root is backed up"        wait_for test "$(versions_of "$WATCH/top.txt")" -ge 1
+check "  ...log shows CREATE"            log_has "CREATE     $WATCH/top.txt"
+echo "deep" > "$WATCH/existing_sub/deep.txt"
+check "file in sub-folder has its real path" wait_for log_has "$WATCH/existing_sub/deep.txt"
+check "file in sub-folder is backed up"  wait_for test "$(versions_of "$WATCH/existing_sub/deep.txt")" -ge 1
+mkdir -p "$WATCH/new/inner"; echo "fresh" > "$WATCH/new/inner/f.txt"
+check "file in a new folder tree is backed up" wait_for test "$(versions_of "$WATCH/new/inner/f.txt")" -ge 1
+mv "$WATCH/new" "$WATCH/renamed"; sleep 0.3
+echo "after rename" > "$WATCH/renamed/inner/g.txt"
+check "renamed folder reports its new path" wait_for log_has "$WATCH/renamed/inner/g.txt"
+mkdir -p "$OUTSIDE/incoming"; echo "moved in" > "$OUTSIDE/incoming/m.txt"
+mv "$OUTSIDE/incoming" "$WATCH/incoming"
+check "folder moved in is watched and backed up" wait_for test "$(versions_of "$WATCH/incoming/m.txt")" -ge 1
+echo "x" > "$WATCH/ignored.swp"; sleep 0.5
+check "--exclude pattern is ignored"     bash -c "! grep -q ignored.swp '$LOG'"
+ln -s "$WATCH" "$WATCH/loop_link"; echo "alive" > "$WATCH/after_link.txt"
+check "symlink loop does not hang FileMon" wait_for log_has "$WATCH/after_link.txt"
+
+# ==========================================================================
+info "Content-addressed, compressed, verified storage"
+obj_count=$(objects)
+echo "hello" > "$WATCH/same_as_top.txt"
+check "identical content in another file is backed up" wait_for test "$(versions_of "$WATCH/same_as_top.txt")" -ge 1
+check "  ...but stored only once (de-duplication)" [ "$(objects)" -eq "$obj_count" ]
+sum=$(sha256sum "$WATCH/top.txt" | cut -c1-64)
+obj=$(find "$STORE/objects" -name "${sum:2}*" | head -1)
+check "stored object is named by the file's SHA-256" [ -n "$obj" ]
+check "stored object is gzip-compressed" bash -c "[ \"\$(head -c2 '$obj' | od -An -tx1 | tr -d ' ')\" = 1f8b ]"
+check "  ...and readable with zcat"     bash -c "zcat '$obj' | grep -qx hello"
+check "stored objects are read-only"    [ "$(stat -c %a "$obj")" = "400" ]
+before=$(versions_of "$WATCH/top.txt")
+echo "hello" > "$WATCH/top.txt"; sleep 0.5; wait_idle
+check "saving identical content adds no version" [ "$(versions_of "$WATCH/top.txt")" -eq "$before" ]
+for i in 1 2 3 4 5; do echo "version $i" > "$WATCH/top.txt"; sleep 0.2; done
+check "--keep 3 limits versions per file" wait_for test "$(versions_of "$WATCH/top.txt")" -eq 3
+dd if=/dev/urandom of="$WATCH/big.bin" bs=1M count=8 status=none
+wait_for test "$(versions_of "$WATCH/big.bin")" -ge 1; wait_idle
+check "a big file written in many chunks is backed up once" [ "$(versions_of "$WATCH/big.bin")" -eq 1 ]
+check "verify reports everything OK"   quiet "$FILEMON" verify
+check "stats shows a summary"          bash -c "'$FILEMON' stats | grep -q 'Files protected'"
+
+# ==========================================================================
+info "No feedback loop"
+wait_idle
+lines1=$(wc -l < "$LOG"); sleep 2; lines2=$(wc -l < "$LOG")
+check "log does not grow while idle"   [ "$lines1" -eq "$lines2" ]
+
+# ==========================================================================
+info "Recovery"
+latest=$(newest "$WATCH/top.txt")
+rm "$WATCH/top.txt"
+check "recover restores to the original location" \
+      bash -c "'$FILEMON' recover '$latest' >/dev/null && grep -qx 'version 5' '$WATCH/top.txt'"
+check "recover refuses to overwrite without --force" bash -c "! '$FILEMON' recover '$latest' >/dev/null 2>&1"
+check "recover --force overwrites"     quiet "$FILEMON" recover "$latest" --force
+check "recover --to <folder> works"    bash -c "'$FILEMON' recover '$latest' --to '$OUTSIDE' >/dev/null && test -f '$OUTSIDE/top.txt'"
+check "path traversal in a backup name is rejected" bash -c "! '$FILEMON' recover '../../etc/passwd' >/dev/null 2>&1"
+check "unknown backup name is rejected" bash -c "! '$FILEMON' recover 'x~0123456789abcdef~20260101T000000.000000Z' >/dev/null 2>&1"
+chmod 700 "$WATCH/existing_sub/deep.txt"; echo "deep v2" > "$WATCH/existing_sub/deep.txt"
+wait_for test "$(versions_of "$WATCH/existing_sub/deep.txt")" -ge 2
+deep=$(newest "$WATCH/existing_sub/deep.txt")
+rm -rf "$WATCH/existing_sub"; sleep 0.3
+check "recover recreates a deleted folder" bash -c "'$FILEMON' recover '$deep' >/dev/null && test -f '$WATCH/existing_sub/deep.txt'"
+check "recover keeps file permissions"  [ "$(stat -c %a "$WATCH/existing_sub/deep.txt")" = "700" ]
+
+# ==========================================================================
+info "Stopping"
+t0=$(date +%s%N)
+check "stop succeeds"                  quiet "$FILEMON" stop
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+check "stop is quick (${ms} ms)"       [ "$ms" -lt 3000 ]
+wait "$FG_PID" 2>/dev/null; FG_PID=""
+"$FILEMON" status >/dev/null; rc=$?
+check "status says not running after stop" [ "$rc" -eq 3 ]
+
+# ==========================================================================
+info "Integrity: damaged backups are detected"
+victim=$(newest "$WATCH/renamed/inner/g.txt")
+vobj=$(find "$STORE/objects" -type f -name "$(sha256sum "$WATCH/renamed/inner/g.txt" | cut -c3-64)*" | head -1)
+chmod 600 "$vobj"; printf 'garbage' > "$vobj"
+check "verify detects a damaged object" bash -c "! '$FILEMON' verify >/dev/null 2>&1"
+cp "$WATCH/renamed/inner/g.txt" "$SANDBOX/g.orig"
+check "recover refuses a damaged backup" bash -c "! '$FILEMON' recover '$victim' --force >/dev/null 2>&1"
+check "  ...and leaves the current file untouched" cmp -s "$WATCH/renamed/inner/g.txt" "$SANDBOX/g.orig"
+
+info "Garbage collection"
+rm -f "$vobj"
+objs_before=$(objects)
+check "gc --now succeeds"              quiet "$FILEMON" gc --now
+check "gc removed content of pruned versions" [ "$(objects)" -lt "$objs_before" ]
+check "verify reports the missing object" bash -c "'$FILEMON' verify | grep -q MISSING"
+
+# ==========================================================================
+info "Config file, multiple folders, JSON log, log rotation, size limit"
+use_storage cfg
+A="$SANDBOX/multi/a"; B="$SANDBOX/multi/b"; mkdir -p "$A" "$B"
+cat > "$XDG_CONFIG_HOME/bad.conf" <<EOF
+watch = $A
+nonsense = 1
+EOF
+check "unknown config setting is reported with its line" \
+      bash -c "'$FILEMON' -c '$XDG_CONFIG_HOME/bad.conf' config 2>&1 | grep -q 'bad.conf:2: unknown setting'"
+mkdir -p "$XDG_CONFIG_HOME/filemon"
+cat > "$XDG_CONFIG_HOME/filemon/config" <<EOF
+# test config
+watch = $A
+watch = $B
+log_format = json
+log_max_size = 4K
+log_keep = 2
+max_file_size = 1K
+keep = 0
+EOF
+check "the shipped example config is valid" quiet "$FILEMON" -c "$(dirname "$FILEMON")/contrib/config.example" config
+check "config command shows config-file values" bash -c "'$FILEMON' config | grep -q 'max_file_size *= 1K'"
+check "start uses the folders from the config file" start_fg
+echo "in a" > "$A/a.txt"; echo "in b" > "$B/b.txt"
+check "both folders are watched"       wait_for bash -c "test \$('$FILEMON' list | grep -c '~') -ge 2"
+head -c 4096 /dev/urandom > "$A/too_big.bin"
+check "files over max_file_size are skipped and logged" wait_for bash -c "grep -q '\"SKIPPED\".*too_big' '$LOG'"
+for i in $(seq 1 40); do echo "line $i" > "$A/f$i.txt"; done
+check "log is rotated at log_max_size"  wait_for test -f "$LOG.1"
+check "every log line is valid JSON"    python3 -c "
+import json,sys
+for f in ['$LOG','$LOG.1']:
+    for line in open(f):
+        json.loads(line)
+"
+stop_fg
+rm -f "$XDG_CONFIG_HOME/filemon/config"
+
+# ==========================================================================
+info "Suspicious-activity alerts"
+use_storage alert
+V="$SANDBOX/victim"; mkdir -p "$V"
+MARK="$SANDBOX/alert_ran"
+cat > "$XDG_CONFIG_HOME/alert.conf" <<EOF
+keep = 1
+alert_encrypted_files = 5
+alert_mass_changes = 0
+alert_command = echo "\$FILEMON_ALERT" > '$MARK'
+EOF
+check "FileMon starts with alerts" start_fg -c "$XDG_CONFIG_HOME/alert.conf" "$V"
+for i in $(seq 1 6); do yes "plain text document number $i" | head -c 4000 > "$V/doc$i.txt"; done
+check "documents are backed up"        wait_for test "$(find "$STORE/versions" -type f | wc -l)" -ge 6
+for i in $(seq 1 6); do head -c 4000 /dev/urandom > "$V/doc$i.txt"; done
+check "encrypted-looking rewrites are flagged SUSPICIOUS" wait_for log_has "SUSPICIOUS"
+check "an ALERT is raised"             wait_for log_has "ALERT"
+check "alert_command runs with the reason" wait_for grep -q "encrypted-looking" "$MARK"
+check "status shows the alert"         bash -c "'$FILEMON' status | grep -q ALERT"
+check "old versions are kept during the alert (keep=1 ignored)" \
+      [ "$(versions_of "$V/doc6.txt")" -ge 2 ]
+check "clear-alert clears it"          bash -c "'$FILEMON' clear-alert | grep -q 'Alert cleared' && ! '$FILEMON' status | grep -q ALERT"
+stop_fg
+
+use_storage mass
+cat > "$XDG_CONFIG_HOME/mass.conf" <<EOF
+alert_mass_changes = 30
+alert_window = 60
+EOF
+M="$SANDBOX/mass"; mkdir -p "$M"
+check "FileMon starts (mass-change threshold 30)" start_fg -c "$XDG_CONFIG_HOME/mass.conf" "$M"
+for i in $(seq 1 35); do echo "$i" > "$M/f$i"; done
+for i in $(seq 1 35); do rm "$M/f$i"; done
+check "mass deletion raises an ALERT"  wait_for log_has "files changed, renamed or deleted"
+stop_fg
+
+# ==========================================================================
+info "Initial backup and daemon mode with storage inside the watched folder"
+use_storage daemon
+export FILEMON_BACKUP_DIR="$WATCH/.filemon/backup"
+export FILEMON_LOG_DIR="$WATCH/.filemon/logs"
+LOG="$FILEMON_LOG_DIR/filemon.log"; STORE="$FILEMON_BACKUP_DIR"
+check "start --daemon --initial-backup returns" quiet "$FILEMON" start "$WATCH" --daemon --initial-backup
+check "daemon is running"              quiet "$FILEMON" status
+check "--initial-backup saved existing files" wait_for test "$(versions_of "$WATCH/after_link.txt")" -ge 1
+echo "daemon" > "$WATCH/d.txt"
+check "daemon backs files up"          wait_for test "$(versions_of "$WATCH/d.txt")" -ge 1
+wait_idle
+lines1=$(wc -l < "$LOG"); sleep 2; lines2=$(wc -l < "$LOG")
+check "own storage inside the watched folder is ignored (no loop)" [ "$lines1" -eq "$lines2" ]
+check "no backups of backups"          bash -c "! '$FILEMON' list | grep -q '^/.*/\.filemon/'"
+check "daemon stops"                   quiet "$FILEMON" stop
+
+# ==========================================================================
+if sudo -n true 2>/dev/null; then
+    SUDO_OK=1
+    info "Process tracking (fanotify, running with sudo)"
+    use_storage fan
+    P="$SANDBOX/procs"; mkdir -p "$P"
+    check "start --track-processes as root" sudo -n -E "$FILEMON" start "$P" --track-processes --daemon
+    sleep 0.5
+    echo "who wrote me" | tee "$P/who.txt" >/dev/null
+    check "log names the program that wrote the file" wait_for sudo -n grep -q "by tee (pid" "$LOG"
+    check "file was backed up"         wait_for bash -c "sudo -n -E '$FILEMON' list '$P/who.txt' | grep -q '~'"
+    check "root daemon stops"          quiet sudo -n -E "$FILEMON" stop
+else
+    info "Skipping fanotify test (needs passwordless sudo)"
+    check "--track-processes without root fails clearly" \
+          bash -c "'$FILEMON' start '$WATCH' --track-processes 2>&1 | grep -q 'needs root'"
+fi
+
+# ==========================================================================
+echo
+echo "=========================================="
+if [ "$FAILED" -eq 0 ]; then
+    echo -e " ${GREEN}All $PASSED tests passed${NC}"
+else
+    echo -e " ${RED}$FAILED failed${NC}, $PASSED passed"
+fi
+echo "=========================================="
+[ "$FAILED" -eq 0 ]

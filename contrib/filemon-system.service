@@ -1,0 +1,34 @@
+# systemd SYSTEM service: runs FileMon as root, e.g. to protect shared folders
+# or to use --track-processes (which records the program behind every change).
+#
+# Install:
+#   sudo mkdir -p /etc/filemon
+#   sudo cp contrib/config.example /etc/filemon/config     # then edit "watch = ..."
+#   sudo cp contrib/filemon-system.service /etc/systemd/system/filemon.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now filemon
+#
+# Backups go to /var/lib/filemon/backup and logs to /var/log/filemon.
+# Restore as root, e.g.:  sudo FILEMON_CONFIG=/etc/filemon/config filemon list
+
+[Unit]
+Description=FileMon - automatic versioned backups (system-wide)
+Documentation=man:filemon(1)
+After=local-fs.target
+
+[Service]
+Type=simple
+Environment=FILEMON_CONFIG=/etc/filemon/config
+Environment=FILEMON_BACKUP_DIR=/var/lib/filemon/backup
+Environment=FILEMON_LOG_DIR=/var/log/filemon
+Environment=XDG_RUNTIME_DIR=/run/filemon
+RuntimeDirectory=filemon
+ExecStart=/usr/local/bin/filemon start --track-processes
+ExecStop=/usr/local/bin/filemon stop
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

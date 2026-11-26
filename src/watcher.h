@@ -1,49 +1,80 @@
 #ifndef WATCHER_H
 #define WATCHER_H
 
-#include <sys/inotify.h>
-#include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
-#include "utils.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <time.h>
+#include "detector.h"
 #include "logger.h"
-#include "backup.h"
+#include "procwatch.h"
+#include "utils.h"
 
-#define EVENT_SIZE (sizeof(struct inotify_event))
-#define EVENT_BUF_LEN (1024 * (EVENT_SIZE + 16))
+/* One inotify watch = one directory. inotify reports only (watch descriptor,
+ * file name), so we remember which path each watch descriptor belongs to. */
+typedef struct {
+    int wd;
+    char *path;
+} watch_entry_t;
 
-typedef enum {
-    EVENT_CREATE = 0,
-    EVENT_MODIFY,
-    EVENT_DELETE,
-    EVENT_MOVED_FROM,
-    EVENT_MOVED_TO,
-    EVENT_UNKNOWN
-} filemon_event_type_t;
+typedef struct {
+    bool initial_backup;          /* back up every existing file at start */
+    bool track_processes;         /* fanotify: record which program wrote a file */
+    bool alerts;
+    unsigned alert_window;
+    unsigned alert_mass_changes;
+    unsigned alert_encrypted_files;
+    const char *alert_command;    /* run through /bin/sh on an alert, may be NULL/"" */
+    unsigned maintenance_interval;/* seconds between retention + clean-up runs */
+} watcher_options_t;
 
 typedef struct {
     int inotify_fd;
     logger_t *logger;
-    pthread_t watcher_thread;
-    bool running;
-    char watch_root[MAX_PATH_LEN];
+    watcher_options_t opts;
+
+    char **roots;
+    size_t nroots;
+
+    watch_entry_t *watches;
+    size_t nwatches;
+    size_t watches_cap;
+
+    char **excluded_dirs;
+    size_t nexcluded_dirs;
+    char **exclude_patterns;
+    size_t nexclude_patterns;
+
+    procwatch_t proc;
+    bool tracking;
+    detector_t detector;
+    time_t last_maintenance;
 } watcher_t;
 
 typedef enum {
     WATCHER_SUCCESS = 0,
     WATCHER_ERROR = -1,
-    WATCHER_INIT_FAILED = -2,
-    WATCHER_ALREADY_RUNNING = -3,
-    WATCHER_NOT_RUNNING = -4
+    WATCHER_INIT_FAILED = -2
 } watcher_status_t;
 
-const char *event_type_to_string(filemon_event_type_t type);
-filemon_event_type_t mask_to_event_type(uint32_t mask);
+watcher_status_t watcher_init(watcher_t *w, logger_t *logger, const watcher_options_t *opts);
 
-int watcher_init(watcher_t *watcher, logger_t *logger, const char *directory);
-watcher_status_t watcher_start(watcher_t *watcher);
-watcher_status_t watcher_stop(watcher_t *watcher);
-void watcher_destroy(watcher_t *watcher);
-void *watcher_thread_func(void *arg);
-int add_watch_recursive(watcher_t *watcher, const char *path);
+/* Add a folder to watch (absolute, symlink-free). */
+int watcher_add_root(watcher_t *w, const char *root);
+
+/* Never watch this folder or anything below it. */
+void watcher_exclude_dir(watcher_t *w, const char *dir);
+
+/* Ignore files and folders whose name matches this shell pattern. */
+void watcher_exclude_pattern(watcher_t *w, const char *pattern);
+
+/* Watch every root. Returns the number of folders watched, or -1. */
+int watcher_start(watcher_t *w);
+
+/* Handle events until *stop becomes non-zero. 0 on a clean stop. */
+int watcher_run(watcher_t *w, volatile sig_atomic_t *stop);
+
+void watcher_destroy(watcher_t *w);
 
 #endif /* WATCHER_H */

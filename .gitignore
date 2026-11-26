@@ -4,18 +4,14 @@ obj/
 *.d
 filemon
 
-# Log files
-logs/*.log
-
-# Backup files
-backup/*
-
-# PID file
-/tmp/filemon.pid
+# Old (v1) run-time folders, in case they are still around
+logs/
+backup/
 
 # Test artifacts
 test_monitor/
 *.tmp
+valgrind.out
 
 # Editor files
 *.swp
@@ -43,4 +39,3 @@ cppcheck-*.xml
 *.gcda
 *.gcno
 
-TECHNICAL_GUIDE.md

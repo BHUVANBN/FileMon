@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.cc }} / ${{ matrix.build }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        build: [all, asan, tsan]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
+
+      # ThreadSanitizer cannot map its shadow memory with Ubuntu 24.04's
+      # default ASLR entropy.
+      - name: Lower ASLR entropy for TSan
+        if: matrix.build == 'tsan'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Build
+        run: make CC=${{ matrix.cc }} ${{ matrix.build }}
+
+      - name: Test
+        run: ./test_script.sh
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev cppcheck shellcheck valgrind
+      - name: cppcheck
+        run: cppcheck --error-exitcode=1 --enable=warning,performance,portability --std=c11 --inline-suppr --quiet src/
+      - name: shellcheck
+        run: shellcheck -S warning test_script.sh verify_build.sh
+      - name: Build
+        run: make
+      - name: valgrind (memory leaks while running a short session)
+        run: |
+          export XDG_CONFIG_HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
+          export FILEMON_BACKUP_DIR=$(mktemp -d)/b FILEMON_LOG_DIR=$(mktemp -d)/l
+          W=$(mktemp -d)
+          valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite \
+            ./filemon start "$W" > valgrind.out 2>&1 &
+          VPID=$!
+          sleep 5
+          for i in $(seq 1 20); do echo "v$i" > "$W/f$i"; done
+          mkdir -p "$W/sub" && echo x > "$W/sub/y"
+          sleep 3
+          ./filemon stop
+          rc=0; wait "$VPID" || rc=$?
+          tail -20 valgrind.out
+          exit "$rc"
+      - name: Man page renders without warnings
+        run: test -z "$(man --warnings -l docs/filemon.1 2>&1 >/dev/null)"

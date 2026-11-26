@@ -1,19 +1,21 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "utils.h"
-#include <stdarg.h>
 
-char *get_timestamp(void) {
-    static char timestamp[TIMESTAMP_LEN];
-    time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
-    
-    if (tm_info == NULL) {
-        return "Unknown time";
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+void format_timestamp(time_t t, char *buf, size_t len) {
+    struct tm tm_info;
+    if (localtime_r(&t, &tm_info) == NULL ||
+        strftime(buf, len, "%Y-%m-%d %H:%M:%S", &tm_info) == 0) {
+        snprintf(buf, len, "unknown-time");
     }
-    
-    strftime(timestamp, TIMESTAMP_LEN, "%Y-%m-%d %H:%M:%S", tm_info);
-    return timestamp;
 }
 
 int is_directory(const char *path) {
@@ -24,14 +26,95 @@ int is_directory(const char *path) {
     return S_ISDIR(statbuf.st_mode);
 }
 
-int create_directory(const char *path) {
-    if (mkdir(path, 0755) == -1) {
-        if (errno != EEXIST) {
-            perror("mkdir");
-            return -1;
+int mkdir_p(const char *path, mode_t mode) {
+    char tmp[MAX_PATH_LEN];
+    if (copy_string(tmp, sizeof(tmp), path) != 0) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    for (char *p = tmp + 1; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, mode) == -1 && errno != EEXIST) {
+                return -1;
+            }
+            *p = '/';
         }
     }
+    if (mkdir(tmp, mode) == -1 && errno != EEXIST) {
+        return -1;
+    }
+    if (!is_directory(tmp)) {
+        errno = ENOTDIR;
+        return -1;
+    }
     return 0;
+}
+
+int path_join(char *out, size_t out_len, const char *dir, const char *name) {
+    size_t dlen = strlen(dir);
+    const char *sep = (dlen > 0 && dir[dlen - 1] == '/') ? "" : "/";
+    int n = snprintf(out, out_len, "%s%s%s", dir, sep, name);
+    if (n < 0 || (size_t)n >= out_len) {
+        return -1;
+    }
+    return 0;
+}
+
+int path_is_within(const char *path, const char *dir) {
+    size_t n = strlen(dir);
+    if (n == 1 && dir[0] == '/') {
+        return path[0] == '/';
+    }
+    if (strncmp(path, dir, n) != 0) {
+        return 0;
+    }
+    return path[n] == '\0' || path[n] == '/';
+}
+
+int make_absolute(const char *path, char *out, size_t out_len) {
+    char resolved[PATH_MAX];
+
+    if (realpath(path, resolved) != NULL) {
+        return copy_string(out, out_len, resolved);
+    }
+
+    /* The file itself may not exist (e.g. it was deleted): resolve its parent. */
+    char tmp[MAX_PATH_LEN];
+    if (copy_string(tmp, sizeof(tmp), path) != 0) {
+        return -1;
+    }
+    char *slash = strrchr(tmp, '/');
+    const char *base = path;
+    const char *parent = ".";
+    if (slash != NULL) {
+        *slash = '\0';
+        base = slash + 1;
+        parent = (slash == tmp) ? "/" : tmp;
+    }
+    if (*base == '\0' || realpath(parent, resolved) == NULL) {
+        return -1;
+    }
+    return path_join(out, out_len, resolved, base);
+}
+
+int copy_string(char *out, size_t out_len, const char *in) {
+    size_t n = strlen(in);
+    if (n >= out_len) {
+        return -1;
+    }
+    memcpy(out, in, n + 1);
+    return 0;
+}
+
+uint64_t fnv1a64(const char *s) {
+    uint64_t h = 1469598103934665603ULL;
+    for (; *s != '\0'; s++) {
+        h ^= (unsigned char)*s;
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 void *safe_malloc(size_t size) {
@@ -57,7 +140,6 @@ char *safe_strdup(const char *s) {
     if (s == NULL) {
         return NULL;
     }
-    
     char *dup = strdup(s);
     if (dup == NULL) {
         fprintf(stderr, "Fatal: strdup failed\n");

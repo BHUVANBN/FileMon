@@ -1,0 +1,29 @@
+# systemd USER service: runs FileMon for one user, starting at login.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/filemon.service ~/.config/systemd/user/
+#   # list your folders in ~/.config/filemon/config ("watch = ~/Documents")
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now filemon
+#
+# Keep it running after logout:  sudo loginctl enable-linger $USER
+# Logs:                          journalctl --user -u filemon  (and the FileMon log file)
+
+[Unit]
+Description=FileMon - automatic versioned backups of your folders
+Documentation=man:filemon(1)
+After=default.target
+
+[Service]
+Type=simple
+# Folders come from ~/.config/filemon/config. Do not add --daemon here.
+ExecStart=/usr/local/bin/filemon start
+ExecStop=/usr/local/bin/filemon stop
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

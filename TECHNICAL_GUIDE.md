@@ -1,740 +1,429 @@
-# FileMon Technical Guide - Concepts & Implementation
+# FileMon Technical Guide
 
-## 📋 Table of Contents
-1. [Project Overview](#project-overview)
-2. [Core Linux Concepts](#core-linux-concepts)
-3. [System Programming Concepts](#system-programming-concepts)
-4. [Architecture & Design Patterns](#architecture--design-patterns)
-5. [Detailed Code Analysis](#detailed-code-analysis)
-6. [Memory Management](#memory-management)
-7. [Concurrency & Threading](#concurrency--threading)
-8. [Error Handling Strategies](#error-handling-strategies)
-9. [Build System & Tooling](#build-system--tooling)
+How FileMon 3 works inside, which Linux and systems-programming concepts it uses, and why
+it is designed the way it is. For *using* FileMon, see [README.md](README.md).
 
----
+## Contents
 
-## 🎯 Project Overview
-
-FileMon is a **production-quality Linux CLI tool** that demonstrates advanced systems programming concepts. It monitors filesystem events in real-time using the Linux `inotify` subsystem and provides automatic backup and recovery capabilities.
-
-### Key Technical Achievements:
-- **Kernel-Userspace Interaction** via inotify API
-- **Multi-threaded Architecture** with thread-safe logging
-- **Low-level File Operations** using direct syscalls
-- **Signal Handling** for graceful shutdown
-- **Memory Safety** with valgrind verification
+1. [Big picture](#1-big-picture)
+2. [Watching files: inotify](#2-watching-files-inotify)
+3. [Who changed it: fanotify](#3-who-changed-it-fanotify)
+4. [The event loop: poll and signals](#4-the-event-loop-poll-and-signals)
+5. [The backup store](#5-the-backup-store)
+6. [Restoring safely](#6-restoring-safely)
+7. [Retention and garbage collection](#7-retention-and-garbage-collection)
+8. [Detecting ransomware-like activity](#8-detecting-ransomware-like-activity)
+9. [Logging: a producer/consumer queue](#9-logging-a-producerconsumer-queue)
+10. [Process management: daemon, PID lock, alert commands](#10-process-management-daemon-pid-lock-alert-commands)
+11. [Configuration](#11-configuration)
+12. [Error handling and robustness](#12-error-handling-and-robustness)
+13. [Testing and quality tooling](#13-testing-and-quality-tooling)
+14. [Design decisions and trade-offs](#14-design-decisions-and-trade-offs)
 
 ---
 
-## 🐧 Core Linux Concepts
+## 1. Big picture
 
-### 1. inotify Subsystem
+```text
+                 ┌─────────────── main thread ────────────────┐   ┌─ logger thread ─┐
+ kernel          │                                            │   │                 │
+ ┌─────────┐ fd  │  watcher_run(): poll() on                  │   │  pops lines,    │
+ │ inotify │────►│   • inotify fd   → handle_event()          │   │  writes file,   │
+ └─────────┘     │   • fanotify fd  → handle_proc_event()     │   │  rotates        │
+ ┌─────────┐ fd  │        │                                   │   │                 │
+ │fanotify │────►│        ├─► backup_create()  (backup.c)     │   └───────▲─────────┘
+ └─────────┘     │        ├─► detector_record_*() (detector.c)│           │
+                 │        └─► logger_write() ─────────────────┼── queue ──┘
+                 │   once an hour: backup_prune_all(), backup_gc()
+                 └────────────────────────────────────────────┘
+```
 
-**Concept**: inotify is a Linux kernel subsystem that notifies filesystem events to applications.
+| File | Responsibility |
+|---|---|
+| `main.c` | Command line, merging defaults/config/env/flags, commands, daemon start-up, PID lock, signals |
+| `config.c` | Config file parser, defaults, `~` expansion, size/bool parsing |
+| `watcher.c` | inotify watches, wd→path table, rename tracking, event loop, fanotify glue, alerts, maintenance |
+| `backup.c` | Content-addressed store: create, restore, list, verify, gc, stats, alert flag |
+| `detector.c` | Sliding-window counters for alerts |
+| `procwatch.c` | fanotify setup and event decoding |
+| `logger.c` | Thread-safe bounded queue, text/JSON formatting, rotation |
+| `sha256.c` | SHA-256 |
+| `utils.c` | Path helpers, `mkdir -p`, timestamps, checked allocation |
 
-**Why it's used**: Provides efficient, real-time filesystem monitoring without polling.
+Event handling, backups and alerts all happen on one thread, so they never need locks.
+The only shared data structure is the log queue.
 
-**Code Implementation**:
+## 2. Watching files: inotify
+
+`inotify` is a kernel API that delivers file-system events through a file descriptor.
+
 ```c
-// Initialize inotify instance
-watcher->inotify_fd = inotify_init();
-if (watcher->inotify_fd == -1) {
-    perror("inotify_init");
-    return WATCHER_INIT_FAILED;
-}
-
-// Add watch for specific events
-uint32_t mask = IN_CREATE | IN_MODIFY | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
-int wd = inotify_add_watch(watcher->inotify_fd, path, mask);
+int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+int wd = inotify_add_watch(fd, "/home/you/Documents",
+                           IN_CREATE | IN_CLOSE_WRITE | IN_DELETE |
+                           IN_MOVED_FROM | IN_MOVED_TO | IN_ONLYDIR | IN_DONT_FOLLOW);
 ```
 
-**Event Processing Loop**:
+`read(fd, …)` then returns a packed sequence of variable-length records:
+
 ```c
-// Block until events are available
-ssize_t length = read(watcher->inotify_fd, buffer, EVENT_BUF_LEN);
-
-// Process each event
-struct inotify_event *event = (struct inotify_event *)&buffer[i];
-filemon_event_type_t event_type = mask_to_event_type(event->mask);
+struct inotify_event {
+    int      wd;       /* which watch */
+    uint32_t mask;     /* what happened */
+    uint32_t cookie;   /* pairs MOVED_FROM with MOVED_TO */
+    uint32_t len;      /* length of name[] including padding */
+    char     name[];   /* file name, relative to the watched folder */
+};
 ```
 
-**Kernel-Userspace Flow**:
-```
-Filesystem Event → Kernel inotify → Event Queue → Userspace read() → Application
-```
+Key points FileMon handles:
 
-### 2. File Descriptors
+- **Not recursive.** A watch covers one directory. FileMon walks the tree at start and adds
+  a watch to every sub-folder, and to new ones as `IN_CREATE | IN_ISDIR` events arrive. When
+  a folder appears, files may already have been written into it before its watch existed,
+  so FileMon scans the new folder and backs those files up too.
+- **Events carry a wd, not a path.** FileMon keeps a **wd → path table** (`watch_entry_t`).
+  Without it, an event in `a/b/c/` can't be turned into a full path.
+- **Renames.** `IN_MOVED_FROM` and `IN_MOVED_TO` carry the same `cookie`. For a folder
+  renamed inside the tree, FileMon rewrites the stored paths of that folder and all its
+  sub-folders; the watches themselves stay valid because they follow the inode. A
+  `MOVED_FROM` with no matching `MOVED_TO` in the same batch means the folder left the
+  tree, so its watches are removed. A `MOVED_TO` with no match means a folder came in from
+  outside, so it is watched and scanned.
+- **`IN_CLOSE_WRITE` instead of `IN_MODIFY`.** `IN_MODIFY` fires on every `write()` call;
+  a program saving a large file may call `write()` thousands of times. `IN_CLOSE_WRITE`
+  fires once, when the file is closed, which is exactly "a save".
+- **Iterate by real record size.** Each record is `sizeof(struct inotify_event) + len`
+  bytes, so the loop always advances by that amount *before* handling the event, so no
+  early `continue` can ever make it spin.
+- **`IN_IGNORED`** means the kernel removed a watch (folder deleted); its table entry is
+  dropped. **`IN_Q_OVERFLOW`** means events were lost; it is logged.
+- **No symlinks.** `IN_DONT_FOLLOW` and `lstat()` keep FileMon out of symlink loops.
+  `inotify_add_watch` returns the *same* wd for a directory already watched, which is used
+  as a second guard against visiting anything twice.
+- **Self-exclusion.** The backup and log folders are excluded by path. Otherwise writing
+  a log line would be an event, which writes a log line, and so on forever.
 
-**Concept**: File descriptors are integer handles that represent open files, sockets, or I/O channels.
+Limits: each watch costs kernel memory and counts against
+`/proc/sys/fs/inotify/max_user_watches`; the event queue holds
+`/proc/sys/fs/inotify/max_queued_events` (16,384 by default).
 
-**Usage in FileMon**:
+## 3. Who changed it: fanotify
+
+inotify tells *what* changed, never *who*. `fanotify` (root only) reports the PID of the
+process behind each event:
+
 ```c
-// inotify file descriptor for event notification
-int inotify_fd;
-
-// File descriptors for low-level copy operations
-int src_fd = open(src, O_RDONLY);
-int dst_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-
-// Read/write operations
-ssize_t bytes_read = read(src_fd, buffer, sizeof(buffer));
-ssize_t bytes_written = write(dst_fd, buffer, bytes_read);
+int fd = fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK, O_RDONLY | O_LARGEFILE);
+fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_CLOSE_WRITE, AT_FDCWD, dir);
 ```
 
-### 3. Signal Handling
+Each event (`struct fanotify_event_metadata`) carries `pid` and an open `fd` for the file.
+FileMon turns the fd into a path with `readlink("/proc/self/fd/N")`, then closes it, and
+reads the program name from `/proc/<pid>/comm` and the user from `/proc/<pid>/status`.
 
-**Concept**: Signals are software interrupts delivered to processes.
+A mount mark reports the *whole filesystem*, so FileMon keeps only events for files whose
+parent folder is in its watch table (this also applies the exclusions). With tracking on,
+inotify is asked for everything *except* `IN_CLOSE_WRITE`; that event comes from fanotify
+instead, so every save is logged once, with its author.
 
-**Implementation**:
+## 4. The event loop: poll and signals
+
 ```c
-// Signal handler function
-static void signal_handler(int signum) {
-    switch (signum) {
-        case SIGINT:
-        case SIGTERM:
-            shutdown_requested = 1;  // Atomic flag for thread safety
-            break;
-    }
-}
-
-// Setup signal handlers with sigaction
-struct sigaction sa;
-sa.sa_handler = signal_handler;
-sigemptyset(&sa.sa_mask);
-sa.sa_flags = 0;
-sigaction(SIGINT, &sa, NULL);
-```
-
-**Signal Safety**: Uses only async-signal-safe operations in handlers.
-
----
-
-## 💻 System Programming Concepts
-
-### 1. System Calls vs Library Functions
-
-**System Calls Used**:
-```c
-// File operations
-open()      // Open file descriptors
-read()      // Read from file descriptors
-write()     // Write to file descriptors
-close()     // Close file descriptors
-
-// Directory operations
-mkdir()     // Create directories
-opendir()   // Open directory streams
-readdir()   // Read directory entries
-
-// Process operations
-fork()      // Create child process (daemon mode)
-getpid()    // Get process ID
-getuid()    // Get user ID
-kill()      // Send signals to processes
-
-// Memory operations
-malloc()    // Allocate memory
-free()      // Free memory
-```
-
-**Why System Calls**: Direct kernel interaction for maximum control and efficiency.
-
-### 2. File System Operations
-
-**Low-level File Copy** (No system("cp")):
-```c
-static int copy_file_low_level(const char *src, const char *dst) {
-    int src_fd = open(src, O_RDONLY);
-    int dst_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    
-    char buffer[4096];
-    ssize_t bytes_read;
-    
-    while ((bytes_read = read(src_fd, buffer, sizeof(buffer))) > 0) {
-        if (write(dst_fd, buffer, bytes_read) != bytes_read) {
-            // Handle write error
-            close(src_fd);
-            close(dst_fd);
-            return -1;
-        }
-    }
-    
-    close(src_fd);
-    close(dst_fd);
-    return 0;
+while (!stop) {
+    poll(fds, 2, 1000);   /* inotify fd + fanotify fd, 1-second timeout */
+    …read and handle events…
 }
 ```
 
-**Directory Traversal**:
+- The inotify fd is **non-blocking**; `poll()` waits for data.
+- `SIGINT`, `SIGTERM` and `SIGHUP` are installed with `sigaction()` **without
+  `SA_RESTART`**, so a signal interrupts `poll()` with `EINTR` and the loop sees the flag
+  at once. The handler only sets a `volatile sig_atomic_t`, the only thing that is safe to
+  do in a signal handler (no `printf`, no `malloc`).
+- The 1-second timeout is a safety net (a signal arriving just before `poll()` is noticed
+  within a second) and drives the hourly maintenance.
+
+The result is a shutdown of about 0.1 s and a process that uses no CPU while idle.
+
+## 5. The backup store
+
+### Layout
+
+```text
+backup/
+  objects/ab/cdef…(.gz)     content, file name = SHA-256 of the *uncompressed* content
+  versions/<path-id>/<name> one text record per saved version
+  tmp/                      work area (same filesystem, for atomic rename)
+  ALERT                     alert flag
+```
+
+A version record:
+
+```text
+version=3
+time=1795718850
+size=3200
+mode=644
+sha256=d72ce5…
+object=d72ce5….gz
+entropy=2.5841
+path=/home/you/Documents/reports/q3.txt
+```
+
+### Content addressing
+
+Naming content by its hash gives:
+
+- **De-duplication for free.** Identical content (two copies of a file, or a file saved back
+  to an earlier state) maps to the same object, which is stored once.
+- **Integrity checking.** Re-hashing an object and comparing with its name detects any
+  corruption (`filemon verify`, and every restore).
+- **Simple "unchanged" detection.** If the new hash equals the newest version's hash, nothing
+  is recorded.
+
+`<path-id>` is a 64-bit FNV-1a hash of the original absolute path. It groups a file's
+versions in one directory, so finding "the newest version of this file" reads only that
+file's versions, not the whole store.
+
+### One pass over the file
+
+`backup_create()` reads the source exactly once, in 64 KB chunks, and for every chunk:
+
+1. updates the SHA-256,
+2. updates a 256-entry byte histogram (for entropy),
+3. writes it through zlib (`gzwrite`) into a temp file in `tmp/`.
+
+Then:
+
+```text
+hash == newest version's hash?  → delete temp, return UNCHANGED
+object already stored?          → delete temp (de-duplicated)
+otherwise                       → chmod 0400, rename(temp, objects/ab/cdef….gz)
+write the version record to tmp/, fsync, link() it to versions/<id>/<name>
+```
+
+- **`rename()` and `link()` are atomic.** A reader sees either nothing or a complete file,
+  never a half-written one, even after a crash or power cut. That is why `tmp/` lives
+  inside the store: both operations only work within one filesystem.
+- **`link()` instead of `rename()` for the record** because `link()` fails with `EEXIST`,
+  which makes the unique name selection race-free (retry with the next microsecond).
+- **`O_NOFOLLOW | O_NONBLOCK` on open, then `fstat()` on the fd** guarantee we back up a
+  regular file and not whatever a symlink points to (and never hang on a FIFO).
+- `fsync()` before linking makes sure the data is on disk before it becomes visible.
+
+### Compression
+
+zlib's gzip format is used so that any object can be inspected with `zcat`. Reading uses
+`gzdopen(fd, "rb")`, which reads uncompressed files transparently too, so stores created
+with `compress = no` (or mixed) just work.
+
+## 6. Restoring safely
+
+`backup_restore()`:
+
+1. validates the name (`<base>~<16 hex>~<digits/T/Z/.>`, no `/`), so a name like
+   `../../etc/passwd` is rejected before any path is built;
+2. refuses an existing destination unless `--force`;
+3. recreates missing parent folders;
+4. decompresses into a **temp file in the destination folder** (named
+   `.filemon-restore-XXXXXX`, which the watcher ignores), hashing as it goes;
+5. **only if the hash matches** the record: `fchmod()` to the original permissions,
+   `fsync()`, then `rename()` over the destination.
+
+A damaged backup therefore can never replace a good file: the temp file is deleted and
+the command reports `damaged (checksum mismatch)`.
+
+## 7. Retention and garbage collection
+
+**Retention** deletes version *records*: beyond `keep` per file, or older than
+`keep_days` (the age comes from the UTC timestamp in the name). The newest version is
+always kept. It runs after each backup (for that file) and hourly for all files.
+
+**Garbage collection** then deletes *objects* that no record references:
+
+1. read every version record and collect the referenced object names (sorted array);
+2. walk `objects/`, `bsearch()` each name, delete unreferenced ones;
+3. delete stale files in `tmp/` left by an interrupted backup.
+
+Two safety rules:
+
+- objects younger than 10 minutes are kept (`--now` disables this), because a backup
+  writes its object a moment *before* its record, and a concurrent `filemon gc` must not
+  delete it in between;
+- if **any** record can't be read, GC deletes nothing, because a damaged record must not
+  cause the content it points to to be thrown away.
+
+While an alert is active (and younger than `alert_hold` hours), retention is suspended,
+so good versions survive an attack.
+
+## 8. Detecting ransomware-like activity
+
+### Entropy
+
+Shannon entropy of a file's bytes, in bits per byte:
+
+```text
+H = − Σ p(b) · log2 p(b)      over byte values b = 0..255
+```
+
+English text is around 4–5, source code 4–5.5, and random or encrypted data is close to 8.0.
+It is computed from the histogram gathered during the backup pass, so it costs nothing
+extra. A rewrite is **suspicious** when:
+
+```text
+previous version entropy < 6.0   and   new entropy ≥ 7.2   and   size ≥ 1 KB
+```
+
+The "previous version was normal" condition is what keeps JPEGs, videos and zip files
+(always high-entropy) from raising false alarms.
+
+### Sliding window
+
+`detector.c` keeps, for each kind of event, a ring buffer holding the timestamps of the
+last *N* events (*N* = threshold). After adding an event, if the buffer is full and the
+oldest of those *N* timestamps is within the window, *N* events happened inside the window:
+
 ```c
-DIR *dir = opendir(path);
-struct dirent *entry;
-
-while ((entry = readdir(dir)) != NULL) {
-    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-        continue;  // Skip . and .. directories
-    }
-    
-    char full_path[MAX_PATH_LEN];
-    snprintf(full_path, MAX_PATH_LEN, "%s/%s", path, entry->d_name);
-    
-    struct stat statbuf;
-    if (stat(full_path, &statbuf) == 0 && S_ISDIR(statbuf.st_mode)) {
-        // Recursively process subdirectory
-        add_watch_recursive(watcher, full_path);
-    }
-}
+w->times[w->next] = now;  w->next = (w->next + 1) % cap;
+if (filled == cap && now - w->times[w->next] < window) → alert
 ```
 
-### 3. Process Management
+That is O(1) time and O(N) memory, with no allocation per event. Alerts are rate-limited
+to one per window.
 
-**Daemon Mode Implementation**:
-```c
-if (daemon_mode) {
-    pid_t pid = fork();
-    if (pid < 0) {
-        perror("fork");
-        return EXIT_FAILURE;
-    }
-    
-    if (pid > 0) {
-        // Parent process exits
-        printf("FileMon started in background (PID: %d)\n", pid);
-        return EXIT_SUCCESS;
-    }
-    
-    // Child process continues
-    if (setsid() < 0) {
-        perror("setsid");
-        return EXIT_FAILURE;
-    }
-    
-    // Detach from terminal
-    close(STDIN_FILENO);
-    close(STDOUT_FILENO);
-    close(STDERR_FILENO);
-}
+### On alert
+
+The `ALERT` file is written atomically into the store (so the state survives restarts and
+is visible to `status`), the event is logged, and `alert_command` is run (section 10).
+
+## 9. Logging: a producer/consumer queue
+
+Disk writes can be slow; event handling must not be. So `logger_write()` only formats the
+line and appends it to a linked-list queue under a mutex, then signals a condition
+variable. A dedicated thread waits on the condition variable, pops lines and writes them.
+
+```text
+main thread                     logger thread
+lock; append; signal; unlock    lock; while empty: cond_wait; pop; unlock; fprintf; fflush
 ```
 
----
+- **Bounded:** at 10,000 queued lines new lines are dropped and counted, and a note with the
+  count is written later. Memory can't grow without limit under an event storm.
+- **Clean shutdown:** `logger_destroy()` sets a flag, broadcasts, and joins the thread, which
+  drains the queue first, so no line is lost.
+- **Rotation:** the writer tracks the file size; past `log_max_size` it renames
+  `filemon.log` → `.1` → `.2` … and reopens. Only the writer thread touches the file, so
+  rotation needs no extra locking.
+- **JSON:** strings are escaped (`"`, `\`, control characters as `\u00XX`); the timestamp
+  is ISO 8601 with the UTC offset.
 
-## 🏗️ Architecture & Design Patterns
+ThreadSanitizer runs on the whole test suite to confirm there are no data races.
 
-### 1. Modular Architecture
+## 10. Process management: daemon, PID lock, alert commands
 
-**Separation of Concerns**:
-```
-main.c      → CLI interface, signal handling, process management
-watcher.c   → inotify integration, event processing
-logger.c    → Thread-safe logging queue
-backup.c    → File backup and recovery operations
-utils.c     → Common utility functions
-```
+### Starting in the background
 
-**Header File Design**:
-```c
-// watcher.h - Public interface
-typedef struct watcher watcher_t;
-int watcher_init(watcher_t *watcher, logger_t *logger, const char *directory);
-watcher_status_t watcher_start(watcher_t *watcher);
-watcher_status_t watcher_stop(watcher_t *watcher);
-
-// Private implementation hidden in watcher.c
-```
-
-### 2. Producer-Consumer Pattern
-
-**Thread-Safe Logging Queue**:
-```c
-typedef struct log_node {
-    log_entry_t entry;
-    struct log_node *next;
-} log_node_t;
-
-typedef struct {
-    log_node_t *head;
-    log_node_t *tail;
-    pthread_mutex_t mutex;    // Mutual exclusion
-    pthread_cond_t cond;      // Condition variable for signaling
-    bool shutdown;
-    pthread_t worker_thread;
-} logger_t;
+```text
+parent                                child
+pipe(); fork()  ─────────────────────► setsid()            new session, no terminal
+read(pipe) … waits                     acquire PID lock, start logger thread, add watches
+                                       chdir("/"); stdin/out/err → /dev/null
+◄───────────── "1" ─────────────────── write(pipe, "1")
+print "started", exit 0               run event loop
 ```
 
-**Producer (Main Thread)**:
-```c
-int logger_log_event(logger_t *logger, const log_entry_t *entry) {
-    pthread_mutex_lock(&logger->mutex);
-    
-    // Add to queue
-    log_node_t *new_node = safe_malloc(sizeof(log_node_t));
-    // ... initialize node ...
-    
-    if (logger->tail == NULL) {
-        logger->head = new_node;
-        logger->tail = new_node;
-    } else {
-        logger->tail->next = new_node;
-        logger->tail = new_node;
-    }
-    
-    pthread_cond_signal(&logger->cond);  // Notify consumer
-    pthread_mutex_unlock(&logger->mutex);
-}
+- `fork()` happens **before** any thread is created (forking a multi-threaded process
+  only copies the calling thread, a classic source of deadlocks).
+- The **ready pipe** means `filemon start --daemon` reports real start-up errors (bad
+  folder, already running, watch limit) instead of claiming success. If the child dies,
+  the parent reads end-of-file and fails.
+- Standard streams are redirected to `/dev/null` rather than closed. A closed fd 1 would
+  be reused by the next `open()`, and a stray `printf` would then write into a backup.
+
+### Single instance: flock()
+
+The PID file (`$XDG_RUNTIME_DIR/filemon.pid`) holds the PID and watched folders, and the
+running instance holds an exclusive **`flock()`** on it. "Is FileMon running?" means "is the
+lock held?". The kernel releases the lock the moment the process dies, even on `SIGKILL`,
+so a crash can never leave a stale PID file that blocks the next start, and the PID in the
+file can't be a recycled number belonging to another program. `filemon stop` sends
+`SIGTERM` and waits for the lock to disappear.
+
+### Running the alert command
+
+The daemon has two threads, and after `fork()` in a multi-threaded process only
+async-signal-safe functions may be called (no `malloc`, so no `setenv`). FileMon
+therefore builds the complete `envp` array (`FILEMON_ALERT=…`, `FILEMON_ALERT_PATH=…`)
+**before** forking, and the child only calls `fork`, `setsid`, `execve` and `_exit`. A
+double fork makes the command a child of init, so FileMon never waits for it and no
+zombie processes accumulate.
+
+## 11. Configuration
+
+`config_t` is filled in four layers, each overriding the previous:
+
+```text
+config_defaults()  →  config_load(file)  →  config_apply_env()  →  command-line flags
 ```
 
-**Consumer (Logger Thread)**:
-```c
-void *logger_worker_thread(void *arg) {
-    logger_t *logger = (logger_t *)arg;
-    
-    while (1) {
-        pthread_mutex_lock(&logger->mutex);
-        
-        // Wait for items or shutdown signal
-        while (logger->head == NULL && !logger->shutdown) {
-            pthread_cond_wait(&logger->cond, &logger->mutex);
-        }
-        
-        // Process queue items
-        if (logger->head != NULL) {
-            log_node_t *node = logger->head;
-            logger->head = node->next;
-            
-            pthread_mutex_unlock(&logger->mutex);
-            
-            // Write to log file (outside critical section)
-            write_log_entry(logger->log_file, &node->entry);
-            
-            // Clean up
-            free(node);
-        } else {
-            pthread_mutex_unlock(&logger->mutex);
-        }
-    }
-}
-```
-
-### 3. State Machine Pattern
-
-**Watcher States**:
-```c
-typedef enum {
-    WATCHER_SUCCESS = 0,
-    WATCHER_ERROR = -1,
-    WATCHER_INIT_FAILED = -2,
-    WATCHER_ALREADY_RUNNING = -3,
-    WATCHER_NOT_RUNNING = -4
-} watcher_status_t;
-
-// State transitions
-watcher_status_t watcher_start(watcher_t *watcher) {
-    if (watcher->running) {
-        return WATCHER_ALREADY_RUNNING;  // Invalid transition
-    }
-    
-    // Initialize and start
-    watcher->running = true;
-    return WATCHER_SUCCESS;
-}
-```
-
----
-
-## 🔍 Detailed Code Analysis
-
-### 1. Event Processing Pipeline
-
-**Event Detection → Logging → Backup**:
-```c
-// 1. Event Detection (inotify)
-struct inotify_event *event = (struct inotify_event *)&buffer[i];
-
-// 2. Event Classification
-filemon_event_type_t event_type = mask_to_event_type(event->mask);
-
-// 3. Log Entry Creation
-log_entry_t log_entry;
-strncpy(log_entry.timestamp, get_timestamp(), TIMESTAMP_LEN - 1);
-log_entry.pid = getpid();
-log_entry.uid = getuid();
-log_entry.event_type = event_type_to_string(event_type);
-log_entry.file_path = full_path;
-
-// 4. Queue for Logging
-logger_log_event(watcher->logger, &log_entry);
-
-// 5. Backup Creation (if needed)
-if (event_type == EVENT_CREATE || event_type == EVENT_MODIFY) {
-    if (!is_directory(full_path)) {
-        backup_create_file(full_path, log_entry.pid, log_entry.uid);
-    }
-}
-```
-
-### 2. Memory Management Strategy
-
-**Safe Allocation Pattern**:
-```c
-void *safe_malloc(size_t size) {
-    void *ptr = malloc(size);
-    if (ptr == NULL) {
-        fprintf(stderr, "Fatal: malloc failed for %zu bytes\n", size);
-        exit(EXIT_FAILURE);  // Fail fast for critical allocations
-    }
-    return ptr;
-}
-
-void *safe_realloc(void *ptr, size_t size) {
-    void *new_ptr = realloc(ptr, size);
-    if (new_ptr == NULL) {
-        fprintf(stderr, "Fatal: realloc failed for %zu bytes\n", size);
-        free(ptr);  // Clean up original pointer
-        exit(EXIT_FAILURE);
-    }
-    return new_ptr;
-}
-```
-
-**String Duplication with Error Handling**:
-```c
-char *safe_strdup(const char *s) {
-    if (s == NULL) {
-        return NULL;
-    }
-    
-    char *dup = strdup(s);
-    if (dup == NULL) {
-        fprintf(stderr, "Fatal: strdup failed\n");
-        exit(EXIT_FAILURE);
-    }
-    return dup;
-}
-```
-
-### 3. Error Handling Framework
-
-**Status Enumerations**:
-```c
-typedef enum {
-    BACKUP_SUCCESS = 0,
-    BACKUP_ERROR = -1,
-    BACKUP_FILE_NOT_FOUND = -2,
-    BACKUP_PERMISSION_DENIED = -3,
-    BACKUP_DISK_FULL = -4
-} backup_status_t;
-```
-
-**Consistent Error Propagation**:
-```c
-backup_status_t backup_create_file(const char *file_path, pid_t pid, uid_t uid) {
-    if (file_path == NULL || !file_exists(file_path)) {
-        return BACKUP_FILE_NOT_FOUND;
-    }
-    
-    if (copy_file_low_level(file_path, backup_path) == -1) {
-        if (errno == ENOSPC) {
-            return BACKUP_DISK_FULL;
-        } else if (errno == EACCES || errno == EPERM) {
-            return BACKUP_PERMISSION_DENIED;
-        }
-        return BACKUP_ERROR;
-    }
-    
-    return BACKUP_SUCCESS;
-}
-```
-
----
-
-## 🧠 Memory Management
-
-### 1. Dynamic Memory Usage
-
-**Queue Node Management**:
-```c
-// Allocation
-log_node_t *new_node = safe_malloc(sizeof(log_node_t));
-new_node->entry.event_type = safe_strdup(entry->event_type);
-new_node->entry.file_path = safe_strdup(entry->file_path);
-
-// Deallocation
-free((void*)node->entry.event_type);
-free((void*)node->entry.file_path);
-free(node);
-```
-
-**Buffer Management**:
-```c
-// Stack-allocated buffers for performance
-char buffer[EVENT_BUF_LEN];           // inotify event buffer
-char backup_path[MAX_PATH_LEN];       // Path construction
-char timestamp[TIMESTAMP_LEN];        // Timestamp formatting
-```
-
-### 2. Memory Leak Prevention
-
-**RAII-like Pattern**:
-```c
-void logger_destroy(logger_t *logger) {
-    // Signal shutdown
-    pthread_mutex_lock(&logger->mutex);
-    logger->shutdown = true;
-    pthread_cond_broadcast(&logger->cond);
-    pthread_mutex_unlock(&logger->mutex);
-    
-    // Wait for thread completion
-    pthread_join(logger->worker_thread, NULL);
-    
-    // Clean up remaining queue items
-    log_node_t *current = logger->head;
-    while (current != NULL) {
-        log_node_t *next = current->next;
-        free((void*)current->entry.event_type);
-        free((void*)current->entry.file_path);
-        free(current);
-        current = next;
-    }
-    
-    // Cleanup synchronization objects
-    pthread_mutex_destroy(&logger->mutex);
-    pthread_cond_destroy(&logger->cond);
-}
-```
-
----
-
-## 🔄 Concurrency & Threading
-
-### 1. Thread Design
-
-**Two-Thread Architecture**:
-```
-Main Thread (Watcher Thread)
-├── inotify event processing
-├── backup operations
-└── signal handling
-
-Logger Thread (Worker Thread)
-├── queue processing
-├── file I/O operations
-└── cleanup tasks
-```
-
-**Thread Creation**:
-```c
-// Logger thread
-if (pthread_create(&logger->worker_thread, NULL, logger_worker_thread, logger) != 0) {
-    perror("pthread_create");
-    return LOG_ERROR;
-}
-
-// Watcher thread
-if (pthread_create(&watcher->watcher_thread, NULL, watcher_thread_func, watcher) != 0) {
-    perror("pthread_create");
-    return WATCHER_ERROR;
-}
-```
-
-### 2. Synchronization Primitives
-
-**Mutex Protection**:
-```c
-pthread_mutex_lock(&logger->mutex);
-// Critical section
-if (logger->shutdown) {
-    pthread_mutex_unlock(&logger->mutex);
-    return LOG_ERROR;
-}
-// ... modify shared data ...
-pthread_mutex_unlock(&logger->mutex);
-```
-
-**Condition Variables**:
-```c
-// Producer signals availability
-pthread_cond_signal(&logger->cond);
-
-// Consumer waits for data
-while (logger->head == NULL && !logger->shutdown) {
-    pthread_cond_wait(&logger->cond, &logger->mutex);
-}
-```
-
-### 3. Atomic Operations
-
-**Signal-Safe Flag**:
-```c
-static volatile sig_atomic_t shutdown_requested = 0;
-
-// Signal handler (async-signal-safe)
-static void signal_handler(int signum) {
-    shutdown_requested = 1;  // Atomic assignment
-}
-
-// Main loop checks flag
-while (!shutdown_requested) {
-    sleep(1);
-}
-```
-
----
-
-## ⚠️ Error Handling Strategies
-
-### 1. Defensive Programming
-
-**Input Validation**:
-```c
-int watcher_init(watcher_t *watcher, logger_t *logger, const char *directory) {
-    if (watcher == NULL || logger == NULL || directory == NULL) {
-        return WATCHER_ERROR;
-    }
-    
-    if (!is_directory(directory)) {
-        fprintf(stderr, "Directory %s does not exist or is not a directory\n", directory);
-        return WATCHER_ERROR;
-    }
-    
-    // ... continue with validated inputs ...
-}
-```
-
-**Resource Cleanup on Error**:
-```c
-if (write_pid_file() == -1) {
-    return EXIT_FAILURE;
-}
-
-if (setup_signal_handlers() == -1) {
-    remove_pid_file();  // Cleanup before exit
-    return EXIT_FAILURE;
-}
-
-if (logger_init(&global_logger, LOG_FILE) != LOG_SUCCESS) {
-    remove_pid_file();
-    return EXIT_FAILURE;
-}
-```
-
-### 2. errno Usage
-
-**System Call Error Reporting**:
-```c
-if (mkdir(path, 0755) == -1) {
-    if (errno != EEXIST) {
-        perror("mkdir");  // Prints: "mkdir: <error message>"
-        return -1;
-    }
-}
-```
-
-**Custom Error Mapping**:
-```c
-if (copy_file_low_level(file_path, backup_path) == -1) {
-    if (errno == ENOSPC) {
-        return BACKUP_DISK_FULL;
-    } else if (errno == EACCES || errno == EPERM) {
-        return BACKUP_PERMISSION_DENIED;
-    }
-    return BACKUP_ERROR;
-}
-```
-
----
-
-## 🔧 Build System & Tooling
-
-### 1. Makefile Design
-
-**Dependency Management**:
-```makefile
-# Automatic dependency generation
-CFLAGS = -std=c99 -Wall -Wextra -Werror -pedantic -O2 -g -MMD -MP
-OBJECTS = $(SOURCES:$(SRCDIR)/%.c=$(OBJDIR)/%.o)
-DEPS = $(OBJECTS:.o=.d)
-
-# Include dependency files
--include $(DEPS)
-```
-
-**Build Targets**:
-```makefile
-debug: CFLAGS += -DDEBUG -O0
-debug: $(TARGET)
-
-release: CFLAGS += -DNDEBUG -O3
-release: clean $(TARGET)
-
-memcheck: $(TARGET)
-    valgrind --leak-check=full --show-leak-kinds=all ./$(TARGET) --help
-
-static-analysis:
-    cppcheck --enable=all --std=c99 $(SRCDIR)/
-```
-
-### 2. Compiler Flags
-
-**Strict Compilation**:
-```makefile
-CFLAGS = -std=c99          # C99 standard
-         -Wall             # All warnings
-         -Wextra           # Extra warnings
-         -Werror           # Treat warnings as errors
-         -pedantic         # Strict ISO C compliance
-         -O2               # Optimization level 2
-         -g                # Debug information
-         -MMD -MP          # Dependency generation
-```
-
-### 3. Testing Framework
-
-**Automated Test Script**:
-```bash
-test_start_monitoring() {
-    ./filemon start "$TEST_DIR" &
-    FILEMON_PID=$!
-    sleep 2
-    
-    if ./filemon status > /dev/null 2>&1; then
-        print_status "FileMon started successfully"
-    else
-        print_error "FileMon failed to start"
-        return 1
-    fi
-}
-```
-
-**Memory Leak Detection**:
-```bash
-memcheck: $(TARGET)
-    valgrind --leak-check=full \
-             --show-leak-kinds=all \
-             --track-origins=yes \
-             --verbose \
-             ./$(TARGET) --help
-```
-
----
-
-## 🎓 Learning Outcomes
-
-This project demonstrates mastery of:
-
-1. **Linux Kernel Internals**: inotify subsystem, signal handling, process management
-2. **System Programming**: Direct syscall usage, file descriptor management
-3. **Concurrent Programming**: POSIX threads, synchronization primitives
-4. **Memory Management**: Dynamic allocation, leak prevention, RAII patterns
-5. **Software Architecture**: Modular design, separation of concerns, state machines
-6. **Build Engineering**: Makefiles, dependency management, testing frameworks
-7. **Defensive Programming**: Error handling, input validation, resource cleanup
-
-### Industry Best Practices Demonstrated:
-- **Code Quality**: Strict compiler flags, static analysis ready
-- **Documentation**: Comprehensive README and technical guides
-- **Testing**: Automated test suites, memory leak detection
-- **Maintainability**: Clean code structure, consistent naming conventions
-- **Performance**: Efficient algorithms, minimal memory overhead
-- **Security**: Input validation, privilege separation, signal safety
-
-This project serves as an excellent example of production-quality systems programming in C, suitable for inclusion in a professional portfolio or as a foundation for more complex system tools.
+The parser is line-based `key = value` with `#` comments and optional quotes. Unknown
+keys and bad values are reported as `file:line:` errors and **stop start-up**: a typo
+in a backup tool should fail loudly, not silently fall back to a default. Folders given on
+the command line replace the config's `watch` list rather than adding to it.
+
+## 12. Error handling and robustness
+
+| Situation | Behaviour |
+|---|---|
+| File disappears before it can be backed up | silently skipped (temp files do this constantly) |
+| Disk full / permission denied | logged as `ERROR` with the reason; FileMon keeps running |
+| File larger than `max_file_size` | logged as `SKIPPED` |
+| Sub-folder can't be watched | logged; the rest of the tree is still watched |
+| Watch limit reached | clear message with the `sysctl` fix |
+| Kernel event queue overflow | logged as `OVERFLOW` |
+| Crash / power loss during a backup | at most a stale temp file (cleaned by GC); no partial objects or records |
+| Damaged object | `verify` reports it; `recover` refuses it and changes nothing |
+| Allocation failure | `safe_malloc()` exits with a message instead of crashing later |
+| `read()`/`write()` interrupted or partial | retried (`EINTR`) and looped until complete |
+
+`errno` is saved immediately after a failing call, before any cleanup call can overwrite it.
+
+## 13. Testing and quality tooling
+
+`test_script.sh` is an end-to-end suite of about 75 checks. It runs real `filemon`
+processes against real folders inside a temporary sandbox (`XDG_CONFIG_HOME`,
+`XDG_RUNTIME_DIR`, `FILEMON_BACKUP_DIR`, `FILEMON_LOG_DIR` all point into it). It covers
+every command, sub-folders, renames, moves, symlink loops, exclusions, de-duplication,
+compression, checksums, tampering, GC, config errors, JSON validity, log rotation, both
+alert types, daemon mode, and (with passwordless sudo) fanotify process tracking. It waits
+for conditions rather than sleeping fixed times, so it also passes under slow sanitizer
+builds.
+
+| Tool | What it catches | How |
+|---|---|---|
+| `-Wall -Wextra -Werror -pedantic` (gcc and clang) | suspicious code, portability | every build |
+| AddressSanitizer + UBSan | buffer overflows, use-after-free, leaks, undefined behaviour | `make asan && ./test_script.sh` |
+| ThreadSanitizer | data races between the main and logger threads | `make tsan && ./test_script.sh` |
+| cppcheck | static bugs (it found a dangling-pointer pattern during development) | `make static-analysis` |
+| valgrind | leaks and invalid memory use in a live session | CI |
+| shellcheck | shell-script mistakes in the test scripts | CI |
+
+GitHub Actions runs gcc and clang × {normal, ASan, TSan} plus the lint job on every push.
+
+## 14. Design decisions and trade-offs
+
+| Decision | Why | Cost |
+|---|---|---|
+| Single-threaded event handling | No locks, simple reasoning, deterministic | A huge file being backed up delays other events (they queue in the kernel) |
+| Plain files, no database | Inspectable with `ls`/`zcat`, copyable with `rsync`, nothing to corrupt as a whole | Listing all versions reads many small files |
+| SHA-256 (own, portable implementation) | Strong content identity, no OpenSSL dependency | Measured ~260 MB/s for the whole uncompressed backup pass (hash + entropy + copy); coreutils' hardware-accelerated `sha256sum` hashes ~6× faster |
+| gzip via zlib | Universal, `zcat`-able, fast enough | Lower ratio than zstd |
+| Entropy heuristic for encryption | Cheap (histogram is free), effective for typical ransomware | Can be evaded by partial/slow encryption; tunable thresholds |
+| Back up on close, not on every write | One version per save | A program that keeps a file open and writes for hours is backed up when it closes it |
+| Keep the newest version forever | You can always get the last state of a deleted file | Deleted files' last versions stay until removed manually |
+| One instance per user | Simple locking and storage ownership | Different folder sets need one config with several `watch` lines |
+
+Ideas for the future: zstd compression, a `prune --file` command, encrypted backup
+storage, a remote/off-site sync target, and fanotify FID mode (kernel ≥ 5.1) for
+create/delete attribution.
