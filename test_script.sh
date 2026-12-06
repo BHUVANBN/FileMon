@@ -327,6 +327,45 @@ check "no backups of backups"          bash -c "! '$FILEMON' list | grep -q '^/.
 check "daemon stops"                   quiet "$FILEMON" stop
 
 # ==========================================================================
+info "Dot-files, unusual names and editor-style saves"
+use_storage names
+N="$SANDBOX/names"; mkdir -p "$N"
+NL="$N/two"$'\n'"lines.txt"
+check "FileMon starts"                 start_fg "$N"
+echo "SECRET=1" > "$N/.env"
+check "a dot-file is backed up and listed" wait_for versions_at_least "$N/.env" 1
+printf 'odd\n' > "$NL"
+check "a name with a line break is backed up" wait_for versions_at_least "$NL" 1
+check "  ...shown escaped in list"     bash -c "'$FILEMON' list | grep -qxF '$N/two\\nlines.txt'"
+check "  ...and the log stays one line per event" \
+      bash -c "grep -F 'BACKUP' '$LOG' | grep -qF 'two\\nlines.txt (saved as two?lines.txt~'"
+echo "v1" > "$N/doc.txt"; wait_for versions_at_least "$N/doc.txt" 1
+echo "v2" > "$N/.doc.txt.tmp" && mv "$N/.doc.txt.tmp" "$N/doc.txt"
+check "an editor-style save (temp file + rename) is backed up" wait_for versions_at_least "$N/doc.txt" 2
+wait_idle
+check "  ...and the temp file leaves no version behind" \
+      bash -c "! '$FILEMON' list | grep -qF '.doc.txt.tmp'"
+echo "v3" > "$N/doc.txt.save-1234" && mv "$N/doc.txt.save-1234" "$N/doc.txt"
+check "  ...also when the temp file is not hidden" wait_for versions_at_least "$N/doc.txt" 3
+wait_idle
+check "  ...which leaves no version behind either" \
+      bash -c "! '$FILEMON' list | grep -qF 'doc.txt.save-1234'"
+echo "long-lived" > "$N/kept.txt"; wait_for versions_at_least "$N/kept.txt" 1
+stop_fg
+check "gc keeps the content of dot-file backups" quiet "$FILEMON" gc --now
+dotname=$(newest "$N/.env"); rm "$N/.env"
+check "  ...so a dot-file can still be restored" \
+      bash -c "'$FILEMON' recover '$dotname' >/dev/null && grep -qx 'SECRET=1' '$N/.env'"
+nlname=$(newest "$NL"); rm "$NL"
+check "a name with a line break is restored exactly" \
+      bash -c "'$FILEMON' recover '$nlname' >/dev/null && [ \"\$(cat \"\$1\")\" = odd ]" _ "$NL"
+check "verify reports everything OK"   quiet "$FILEMON" verify
+gone=$(newest "$N/kept.txt")
+find "$STORE/objects" -type f -name "$(sha256sum "$N/kept.txt" | cut -c3-64)*" -delete
+check "restoring a version whose content is gone says so" \
+      bash -c "'$FILEMON' recover '$gone' --force 2>&1 | grep -q 'content of this backup is missing'"
+
+# ==========================================================================
 if sudo -n true 2>/dev/null; then
     SUDO_OK=1
     info "Process tracking (fanotify, running with sudo)"

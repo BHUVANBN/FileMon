@@ -91,7 +91,10 @@ static void free_list(char **list, size_t n) {
     free(list);
 }
 
-/* Sorted list of entries in a directory (skipping dot-files). */
+/* Sorted list of entries in a directory (without "." and "..").
+ * Names starting with a dot must be included: versions of dot-files such as
+ * ".env~<id>~<stamp>" live here, and skipping them hid those versions from
+ * list/stats/prune and let gc delete their content. */
 static char **list_dir(const char *dir, size_t *count) {
     *count = 0;
     DIR *d = opendir(dir);
@@ -100,7 +103,7 @@ static char **list_dir(const char *dir, size_t *count) {
     char **list = NULL;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        if (e->d_name[0] == '.') continue;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (*count == cap) {
             cap = cap ? cap * 2 : 16;
             list = safe_realloc(list, cap * sizeof(*list));
@@ -154,6 +157,29 @@ static int object_path(const char *object, char *out, size_t len) {
     return path_join(out, len, dir, object + 2);
 }
 
+static int hex_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+/* Decode a pathhex= value into out. Returns true if it was valid; out is
+ * left unchanged otherwise. */
+static bool decode_hex_path(const char *hex, char *out_final, size_t len) {
+    char out[MAX_PATH_LEN];
+    if (len > sizeof(out)) len = sizeof(out);
+    size_t o = 0;
+    for (; hex[0] && hex[1]; hex += 2) {
+        int hi = hex_value(hex[0]), lo = hex_value(hex[1]);
+        if (hi < 0 || lo < 0 || (hi == 0 && lo == 0) || o + 1 >= len) return false;
+        out[o++] = (char)(hi * 16 + lo);
+    }
+    if (hex[0] != '\0' || o == 0) return false;
+    out[o] = '\0';
+    memcpy(out_final, out, o + 1);
+    return true;
+}
+
 /* Parse a version file. */
 static backup_status_t read_version_file(const char *path, const char *name, backup_info_t *info) {
     FILE *f = fopen(path, "re");
@@ -167,6 +193,7 @@ static backup_status_t read_version_file(const char *path, const char *name, bac
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
+    bool exact_path = false;
     while ((n = getline(&line, &cap, f)) > 0) {
         if (line[n - 1] == '\n') line[n - 1] = '\0';
         if (!strncmp(line, "time=", 5))         info->backup_time = (time_t)strtoll(line + 5, NULL, 10);
@@ -175,7 +202,10 @@ static backup_status_t read_version_file(const char *path, const char *name, bac
         else if (!strncmp(line, "entropy=", 8)) info->entropy = strtod(line + 8, NULL);
         else if (!strncmp(line, "sha256=", 7))  snprintf(info->sha256, sizeof(info->sha256), "%s", line + 7);
         else if (!strncmp(line, "object=", 7))  snprintf(info->object, sizeof(info->object), "%s", line + 7);
-        else if (!strncmp(line, "path=", 5))    snprintf(info->original_path, sizeof(info->original_path), "%s", line + 5);
+        else if (!strncmp(line, "path=", 5) && !exact_path)
+            snprintf(info->original_path, sizeof(info->original_path), "%s", line + 5);
+        else if (!strncmp(line, "pathhex=", 8)) exact_path = decode_hex_path(line + 8, info->original_path,
+                                                                          sizeof(info->original_path));
     }
     free(line);
     fclose(f);
@@ -299,7 +329,6 @@ backup_status_t backup_create(const char *file_path, backup_result_t *res) {
     res->entropy = -1.0;
 
     if (file_path == NULL || store_dir[0] == '\0') return res->status = BACKUP_ERROR;
-    if (strchr(file_path, '\n') != NULL) return res->status = BACKUP_SKIPPED;
 
     int src = open(file_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (src < 0) {
@@ -430,11 +459,26 @@ backup_status_t backup_create(const char *file_path, backup_result_t *res) {
 
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
-    char meta[MAX_PATH_LEN + 512];
+    /* The record is one "key=value" per line, so a path containing a line
+     * break (or other control character) is written readable-but-escaped in
+     * path= and exactly, hex-encoded, in pathhex=, which readers prefer. */
+    char shown[MAX_PATH_LEN], phex[2 * MAX_PATH_LEN + 1] = "";
+    display_name(file_path, shown, sizeof(shown));
+    if (has_control_chars(file_path)) {
+        static const char hx[] = "0123456789abcdef";
+        size_t o = 0;
+        for (const unsigned char *q = (const unsigned char *)file_path; *q; q++) {
+            phex[o++] = hx[*q >> 4];
+            phex[o++] = hx[*q & 15];
+        }
+        phex[o] = '\0';
+    }
+    char meta[3 * MAX_PATH_LEN + 512];
     int mlen = snprintf(meta, sizeof(meta),
-                        "version=3\ntime=%lld\nsize=%lld\nmode=%o\nsha256=%s\nobject=%s\nentropy=%.4f\npath=%s\n",
+                        "version=3\ntime=%lld\nsize=%lld\nmode=%o\nsha256=%s\nobject=%s\nentropy=%.4f\npath=%s\n%s%s%s",
                         (long long)now.tv_sec, (long long)st.st_size, (unsigned)(st.st_mode & 07777),
-                        res->sha256, object, res->entropy, file_path);
+                        res->sha256, object, res->entropy, shown,
+                        phex[0] ? "pathhex=" : "", phex, phex[0] ? "\n" : "");
     if (mlen < 0 || (size_t)mlen >= sizeof(meta) || write_all(vfd, meta, (size_t)mlen) != 0 ||
         fchmod(vfd, 0600) != 0 || fsync(vfd) != 0) {
         int e = errno;
@@ -451,8 +495,15 @@ backup_status_t backup_create(const char *file_path, backup_result_t *res) {
     gmtime_r(&now.tv_sec, &utc);
     strftime(stamp, sizeof(stamp), "%Y%m%dT%H%M%S", &utc);
 
+    /* Control characters in the name would make the backup name impossible
+     * to type; show them as '?' (the record keeps the exact path). */
+    char safe_base[MAX_BASE_LEN + 1];
+    snprintf(safe_base, sizeof(safe_base), "%.*s", MAX_BASE_LEN, base);
+    for (char *q = safe_base; *q; q++) {
+        if ((unsigned char)*q < 0x20 || *q == 0x7f) *q = '?';
+    }
     char prefix[128]; /* base (<=100) + "~" + 16 hex + "~" */
-    snprintf(prefix, sizeof(prefix), "%.*s~%s~", MAX_BASE_LEN, base, id);
+    snprintf(prefix, sizeof(prefix), "%s~%s~", safe_base, id);
 
     long usec = now.tv_nsec / 1000;
     int linked = -1;
@@ -515,7 +566,11 @@ backup_status_t backup_restore(const char *name, const char *dest, bool force,
     if (mkdir_p(parent, 0755) != 0) return status_from_errno(errno);
 
     gzFile gz = open_object(info.object);
-    if (gz == NULL) return BACKUP_CORRUPT;
+    if (gz == NULL) {
+        char op[MAX_PATH_LEN];
+        bool gone = object_path(info.object, op, sizeof(op)) == 0 && !file_exists(op);
+        return gone ? BACKUP_CONTENT_MISSING : BACKUP_CORRUPT;
+    }
 
     /* Temp file in the destination folder ("filemon-restore" names are
      * ignored by the watcher), checked, then rename()d into place. */
@@ -648,7 +703,8 @@ int backup_list(const char *filter_path) {
     for (size_t i = 0; i < c.n; i++) {
         if (strcmp(current, c.items[i].original_path) != 0) {
             current = c.items[i].original_path;
-            printf("\n%s\n", current);
+            char shown[MAX_PATH_LEN];
+            printf("\n%s\n", display_name(current, shown, sizeof(shown)));
         }
         char ts[TIMESTAMP_LEN], sz[32];
         format_timestamp(c.items[i].backup_time, ts, sizeof(ts));
@@ -800,6 +856,39 @@ int backup_gc(long grace_seconds, unsigned long long *freed) {
     return g.removed;
 }
 
+unsigned backup_forget_temp(const char *old_path, const char *new_sha256, long window_seconds) {
+    if (old_path == NULL || new_sha256 == NULL || backup_retention_paused()) return 0;
+    char id[PATH_ID_LEN + 1], dir[MAX_PATH_LEN];
+    snprintf(id, sizeof(id), "%016" PRIx64, fnv1a64(old_path));
+    if (sub_path(dir, sizeof(dir), "versions", id) != 0) return 0;
+
+    size_t n;
+    char **names = list_dir(dir, &n);
+    if (n == 0) {
+        free_list(names, n);
+        return 0;
+    }
+    time_t cutoff = time(NULL) - window_seconds;
+    bool temp = true;
+    for (size_t i = 0; i < n && temp; i++) {
+        char p[MAX_PATH_LEN];
+        backup_info_t info;
+        temp = path_join(p, sizeof(p), dir, names[i]) == 0 &&
+               read_version_file(p, names[i], &info) == BACKUP_SUCCESS &&
+               strcmp(info.original_path, old_path) == 0 &&   /* not an id collision */
+               info.backup_time >= cutoff &&
+               (i + 1 < n || strcmp(info.sha256, new_sha256) == 0);
+    }
+    unsigned removed = 0;
+    for (size_t i = 0; i < n && temp; i++) {
+        char p[MAX_PATH_LEN];
+        if (path_join(p, sizeof(p), dir, names[i]) == 0 && unlink(p) == 0) removed++;
+    }
+    if (temp) rmdir(dir);
+    free_list(names, n);
+    return removed;
+}
+
 unsigned backup_prune_all(void) {
     char vroot[MAX_PATH_LEN];
     if (sub_path(vroot, sizeof(vroot), "versions", NULL) != 0) return 0;
@@ -898,7 +987,9 @@ int backup_stats(void) {
         qsort(s.per_file.items, s.per_file.n, sizeof(backup_info_t), cmp_count_desc);
         printf("\nMost-changed files:\n");
         for (size_t i = 0; i < s.per_file.n && i < 5; i++) {
-            printf("  %4lld  %s\n", (long long)s.per_file.items[i].size, s.per_file.items[i].original_path);
+            char shown[MAX_PATH_LEN];
+            printf("  %4lld  %s\n", (long long)s.per_file.items[i].size,
+                   display_name(s.per_file.items[i].original_path, shown, sizeof(shown)));
         }
     }
     free(s.per_file.items);
@@ -973,6 +1064,7 @@ const char *backup_status_str(backup_status_t status) {
         case BACKUP_INVALID_NAME:       return "invalid backup name";
         case BACKUP_DESTINATION_EXISTS: return "destination already exists";
         case BACKUP_CORRUPT:            return "stored copy is damaged (checksum mismatch)";
+        case BACKUP_CONTENT_MISSING:    return "stored content is missing";
         default:                        return "error";
     }
 }

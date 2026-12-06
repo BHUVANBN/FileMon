@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.0.1
+
+Fixes:
+
+- **Backups of dot-files were lost.** Versions of files whose names start with a dot
+  (`.env`, `.bashrc`, `.gitignore`, ...) were saved, but hidden from `list`, `stats`,
+  `verify` and retention, and the hourly clean-up deleted their content, so they could
+  not be restored. They are now handled like any other file. Content already deleted
+  cannot be brought back; dot-files are backed up again on their next save (or with
+  `--initial-backup`).
+- **File names containing a line break** were silently not backed up. They are now backed
+  up and restored exactly; `list`, `stats`, `recover` and the log show the line break as
+  `\n`, and the backup name shows it as `?`.
+- **The text log** could be split over two lines by such a name; control characters in
+  names are now escaped.
+- **Editor-style saves** (write a temp file, then rename it over the original) left a
+  version of the temp file in `list` forever. When a file that existed only for a few
+  seconds is renamed onto another watched file with the same content, its versions are
+  removed (the content is kept under the real name).
+- `recover` of a version whose stored content is missing now says so, instead of
+  reporting a checksum mismatch.
+
 ## 3.0.0
 
 New features:

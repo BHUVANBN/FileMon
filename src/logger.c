@@ -98,7 +98,10 @@ static char *format_record(const logger_t *logger, const log_record_t *r) {
     } else {
         char ts[TIMESTAMP_LEN];
         strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm);
-        sb_printf(&b, "[%s] %-10s %s", ts, r->event, r->path);
+        /* One record per line: control characters in names are escaped. */
+        char *shown = safe_malloc(2 * MAX_PATH_LEN);
+        sb_printf(&b, "[%s] %-10s %s", ts, r->event, display_name(r->path, shown, 2 * MAX_PATH_LEN));
+        free(shown);
         bool open = false;
         if (r->backup) { sb_printf(&b, " (saved as %s", r->backup); open = true; }
         if (r->detail) { sb_printf(&b, "%s%s", open ? "; " : " (", r->detail); open = true; }

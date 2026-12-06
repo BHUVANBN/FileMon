@@ -1,6 +1,7 @@
 #ifndef UTILS_H
 #define UTILS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -39,5 +40,12 @@ void *safe_realloc(void *ptr, size_t size);
 char *safe_strdup(const char *s);
 int file_exists(const char *path);
 off_t get_file_size(const char *path);
+
+/* Copy a name for display, with control characters (e.g. a line break in a
+ * file name) shown as \n, \t, \r or \xNN. Truncates to fit; returns out. */
+const char *display_name(const char *in, char *out, size_t len);
+
+/* true if s contains a control character (0x01-0x1f or 0x7f). */
+bool has_control_chars(const char *s);
 
 #endif /* UTILS_H */

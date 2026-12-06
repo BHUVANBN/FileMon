@@ -90,6 +90,12 @@ Key points FileMon handles:
   `MOVED_FROM` with no matching `MOVED_TO` in the same batch means the folder left the
   tree, so its watches are removed. A `MOVED_TO` with no match means a folder came in from
   outside, so it is watched and scanned.
+- **Editor-style saves.** Many editors save by writing a temp file and renaming it over
+  the original. The temp file is backed up when it is closed; when it is then renamed
+  onto a watched path, the new path is backed up and `backup_forget_temp()` removes the
+  temp path's versions, but only if *all* of them are younger than 30 s and the newest has
+  the same content as the new backup (so nothing is lost, the content stays under the
+  real name). It does nothing while an alert is active.
 - **`IN_CLOSE_WRITE` instead of `IN_MODIFY`.** `IN_MODIFY` fires on every `write()` call;
   a program saving a large file may call `write()` thousands of times. `IN_CLOSE_WRITE`
   fires once, when the file is closed, which is exactly "a save".
@@ -175,6 +181,16 @@ object=d72ce5….gz
 entropy=2.5841
 path=/home/you/Documents/reports/q3.txt
 ```
+
+The record is one `key=value` per line, so a path containing a control character (a
+line break is legal in Linux file names) is written escaped (`\n`, `\xNN`) in `path=` and
+exactly, hex-encoded, in an extra `pathhex=` line, which readers prefer. The version's
+name shows such characters as `?` so it can be typed; `list`, `stats`, `recover` and the
+text log show them escaped.
+
+Every directory scan of the store includes names that start with a dot: versions of
+`.env` or `.bashrc` are named `.env~<id>~<stamp>`. (Before 3.0.1 they were skipped, which
+hid them from `list` and let `gc` delete their content.)
 
 ### Content addressing
 
@@ -389,6 +405,7 @@ the command line replace the config's `watch` list rather than adding to it.
 | Kernel event queue overflow | logged as `OVERFLOW` |
 | Crash / power loss during a backup | at most a stale temp file (cleaned by GC); no partial objects or records |
 | Damaged object | `verify` reports it; `recover` refuses it and changes nothing |
+| Object missing (deleted by hand) | `verify` reports `MISSING`; `recover` says the content is missing and changes nothing |
 | Allocation failure | `safe_malloc()` exits with a message instead of crashing later |
 | `read()`/`write()` interrupted or partial | retried (`EINTR`) and looped until complete |
 

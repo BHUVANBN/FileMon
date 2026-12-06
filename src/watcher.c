@@ -34,8 +34,11 @@
 #define RESTORE_TMP_PATTERN ".filemon-restore-*"
 #define GC_GRACE_SECONDS 600
 
+#define TEMP_FILE_WINDOW 30   /* seconds; see backup_forget_temp() */
+
 typedef struct {
     uint32_t cookie;
+    bool is_dir;
     char path[MAX_PATH_LEN];
 } pending_move_t;
 
@@ -186,10 +189,13 @@ static void note_change(watcher_t *w, const char *path) {
 /* Backups                                                                  */
 /* ======================================================================== */
 
-/* who may be NULL (unknown writer). */
-static void do_backup(watcher_t *w, const char *path, const proc_event_t *who) {
-    backup_result_t res;
-    backup_status_t s = backup_create(path, &res);
+/* who may be NULL (unknown writer); out may be NULL. */
+static backup_status_t do_backup(watcher_t *w, const char *path, const proc_event_t *who,
+                                 backup_result_t *out) {
+    backup_result_t local;
+    backup_result_t *resp = out ? out : &local;
+    backup_status_t s = backup_create(path, resp);
+    backup_result_t res = *resp;
     char detail[160];
     log_record_t r = { "BACKUP", path, NULL, NULL, 0, -1, NULL };
     if (who != NULL) {
@@ -234,6 +240,7 @@ static void do_backup(watcher_t *w, const char *path, const proc_event_t *who) {
             raise_alert(w, reason, path);
         }
     }
+    return s;
 }
 
 /* ======================================================================== */
@@ -298,7 +305,7 @@ static int add_watch_recursive(watcher_t *w, const char *dir, bool scan_files, b
             if (scan_files && !is_root) logger_log(w->logger, "CREATE", full, "folder");
             add_watch_recursive(w, full, scan_files, false);
         } else if (scan_files && S_ISREG(st.st_mode)) {
-            do_backup(w, full, NULL);
+            do_backup(w, full, NULL, NULL);
         }
     }
     closedir(d);
@@ -391,31 +398,41 @@ static void handle_event(watcher_t *w, const struct inotify_event *ev,
     } else if (ev->mask & IN_CLOSE_WRITE) {
         logger_log(w->logger, "MODIFY", full, NULL);
         note_change(w, full);
-        do_backup(w, full, NULL);
+        do_backup(w, full, NULL, NULL);
     } else if (ev->mask & IN_DELETE) {
         logger_log(w->logger, "DELETE", full, kind);
         note_change(w, full);
     } else if (ev->mask & IN_MOVED_FROM) {
         logger_log(w->logger, "MOVED_FROM", full, kind);
         note_change(w, full);
-        if (is_dir) {
-            if (*npending == MAX_PENDING_MOVES) {
-                unwatch_subtree(w, pending[0].path);
-                memmove(pending, pending + 1, (MAX_PENDING_MOVES - 1) * sizeof(*pending));
-                (*npending)--;
-            }
-            pending[*npending].cookie = ev->cookie;
-            memcpy(pending[*npending].path, full, sizeof(full));
-            (*npending)++;
+        /* Remember the move until its MOVED_TO: a folder's watches must
+         * follow it, and a file may turn out to be an editor's temp file. */
+        if (*npending == MAX_PENDING_MOVES) {
+            if (pending[0].is_dir) unwatch_subtree(w, pending[0].path);
+            memmove(pending, pending + 1, (MAX_PENDING_MOVES - 1) * sizeof(*pending));
+            (*npending)--;
         }
+        pending[*npending].cookie = ev->cookie;
+        pending[*npending].is_dir = is_dir;
+        memcpy(pending[*npending].path, full, sizeof(full));
+        (*npending)++;
     } else if (ev->mask & IN_MOVED_TO) {
         logger_log(w->logger, "MOVED_TO", full, kind);
         if (!is_dir) {
-            do_backup(w, full, NULL);
+            backup_result_t res;
+            backup_status_t s = do_backup(w, full, NULL, &res);
+            for (size_t i = 0; i < *npending; i++) {
+                if (pending[i].cookie != ev->cookie || pending[i].is_dir) continue;
+                if (s == BACKUP_SUCCESS || s == BACKUP_UNCHANGED) {
+                    backup_forget_temp(pending[i].path, res.sha256, TEMP_FILE_WINDOW);
+                }
+                pending[i] = pending[--(*npending)];
+                break;
+            }
             return;
         }
         for (size_t i = 0; i < *npending; i++) {
-            if (pending[i].cookie == ev->cookie) {
+            if (pending[i].cookie == ev->cookie && pending[i].is_dir) {
                 rename_subtree(w, pending[i].path, full);
                 pending[i] = pending[--(*npending)];
                 return;
@@ -444,7 +461,7 @@ static void handle_proc_event(const proc_event_t *ev, void *ctx) {
     log_record_t r = { "MODIFY", ev->path, NULL, NULL, ev->pid, ev->uid, ev->comm };
     logger_write(w->logger, &r);
     note_change(w, ev->path);
-    do_backup(w, ev->path, ev);
+    do_backup(w, ev->path, ev, NULL);
 }
 
 static void maintenance(watcher_t *w) {
@@ -515,7 +532,9 @@ int watcher_run(watcher_t *w, volatile sig_atomic_t *stop) {
         }
 
         /* MOVED_FROM without a matching MOVED_TO: the folder left the tree. */
-        for (size_t i = 0; i < npending; i++) unwatch_subtree(w, pending[i].path);
+        for (size_t i = 0; i < npending; i++) {
+            if (pending[i].is_dir) unwatch_subtree(w, pending[i].path);
+        }
         npending = 0;
 
         if (w->nwatches == 0) {

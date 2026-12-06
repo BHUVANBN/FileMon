@@ -345,7 +345,7 @@ sudo FILEMON_CONFIG=/etc/filemon/config FILEMON_BACKUP_DIR=/var/lib/filemon/back
 Text (default), one line per event:
 
 ```text
-[2026-11-27 00:57:30] STARTED    /home/you/Documents (pid 65165, version 3.0.0, 2 folder(s) in total, keep 10 version(s))
+[2026-11-27 00:57:30] STARTED    /home/you/Documents (pid 65165, version 3.0.1, 2 folder(s) in total, keep 10 version(s))
 [2026-11-27 00:57:30] CREATE     /home/you/Documents/todo.txt
 [2026-11-27 00:57:30] MODIFY     /home/you/Documents/todo.txt
 [2026-11-27 00:57:30] BACKUP     /home/you/Documents/todo.txt (saved as todo.txt~5d1c…~20261126T192730.981154Z)

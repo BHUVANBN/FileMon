@@ -20,7 +20,7 @@
 #include "utils.h"
 #include "watcher.h"
 
-#define FILEMON_VERSION "3.0.0"
+#define FILEMON_VERSION "3.0.1"
 #define EXIT_NOT_RUNNING 3 /* same convention as "systemctl status" */
 #define GC_DEFAULT_GRACE 600
 
@@ -463,9 +463,11 @@ static int cmd_recover(const config_t *cfg, const cli_t *cli, const char *name) 
     char restored[MAX_PATH_LEN];
     backup_status_t s = backup_restore(name, cli->restore_to, cli->force, restored, sizeof(restored));
     switch (s) {
-        case BACKUP_SUCCESS:
-            printf("Restored %s\n      -> %s\n", name, restored);
+        case BACKUP_SUCCESS: {
+            char shown[MAX_PATH_LEN];
+            printf("Restored %s\n      -> %s\n", name, display_name(restored, shown, sizeof(shown)));
             return EXIT_SUCCESS;
+        }
         case BACKUP_INVALID_NAME:
             fprintf(stderr, "Error: '%s' is not a valid backup name (copy it from: filemon list)\n", name);
             return EXIT_FAILURE;
@@ -475,6 +477,10 @@ static int cmd_recover(const config_t *cfg, const cli_t *cli, const char *name) 
         case BACKUP_DESTINATION_EXISTS:
             fprintf(stderr, "Error: the destination already exists. Use --force to overwrite it,\n"
                             "or --to <path> to restore somewhere else.\n");
+            return EXIT_FAILURE;
+        case BACKUP_CONTENT_MISSING:
+            fprintf(stderr, "Error: the stored content of this backup is missing; nothing was changed.\n"
+                            "Try another version, and run 'filemon verify'.\n");
             return EXIT_FAILURE;
         case BACKUP_CORRUPT:
             fprintf(stderr, "Error: this backup is damaged (checksum mismatch); nothing was changed.\n"

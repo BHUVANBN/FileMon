@@ -159,3 +159,31 @@ off_t get_file_size(const char *path) {
     }
     return statbuf.st_size;
 }
+
+const char *display_name(const char *in, char *out, size_t len) {
+    static const char hex[] = "0123456789abcdef";
+    if (len == 0) return out;
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)in; *p; p++) {
+        char esc[5];
+        size_t n;
+        if (*p == '\n')      { memcpy(esc, "\\n", 2); n = 2; }
+        else if (*p == '\t') { memcpy(esc, "\\t", 2); n = 2; }
+        else if (*p == '\r') { memcpy(esc, "\\r", 2); n = 2; }
+        else if (*p < 0x20 || *p == 0x7f) {
+            esc[0] = '\\'; esc[1] = 'x'; esc[2] = hex[*p >> 4]; esc[3] = hex[*p & 15]; n = 4;
+        } else { esc[0] = (char)*p; n = 1; }
+        if (o + n >= len) break;
+        memcpy(out + o, esc, n);
+        o += n;
+    }
+    out[o] = '\0';
+    return out;
+}
+
+bool has_control_chars(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) return true;
+    }
+    return false;
+}

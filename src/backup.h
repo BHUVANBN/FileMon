@@ -57,7 +57,8 @@ typedef enum {
     BACKUP_DISK_FULL = -4,
     BACKUP_INVALID_NAME = -5,
     BACKUP_DESTINATION_EXISTS = -6,
-    BACKUP_CORRUPT = -7           /* stored content does not match its checksum */
+    BACKUP_CORRUPT = -7,          /* stored content does not match its checksum */
+    BACKUP_CONTENT_MISSING = -8   /* the version's stored content is gone */
 } backup_status_t;
 
 typedef struct {
@@ -83,6 +84,14 @@ backup_status_t backup_read_info(const char *name, backup_info_t *info);
  * The content is checked against its SHA-256 before anything is replaced. */
 backup_status_t backup_restore(const char *name, const char *dest, bool force,
                                char *dest_out, size_t dest_out_len);
+
+/* A file was renamed to a path whose new backup has content new_sha256.
+ * If every version of old_path is younger than window_seconds and the newest
+ * has that same content, old_path was a temporary file (e.g. an editor's
+ * "write a temp file, then rename it over the original" save): its versions
+ * are removed, as the content is kept under the new path. Nothing is removed
+ * while an alert is active. Returns the number of versions removed. */
+unsigned backup_forget_temp(const char *old_path, const char *new_sha256, long window_seconds);
 
 /* Print versions grouped by file (all, or only filter_path). Returns count or -1. */
 int backup_list(const char *filter_path);
