@@ -10,6 +10,12 @@ Fixes:
   versions of files in a deleted folder tree can be listed again.
 - **`recover --to <folder>/`** failed when the folder did not exist yet. A destination
   ending in `/` is now always a folder: it is created and the file is restored inside it.
+- **A rename could be mistaken for a move out of the watched tree** when the kernel
+  delivered its two halves (`MOVED_FROM`, `MOVED_TO`) in separate reads, which inotify
+  does not rule out. The editor temp file of such a save then kept a stray version.
+  An unmatched `MOVED_FROM` now waits up to 10 ms for its other half.
+- Test suite: the de-duplication check no longer races with the backup of the previous
+  test's file.
 
 ## 3.0.1
 

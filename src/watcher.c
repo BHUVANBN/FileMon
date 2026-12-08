@@ -35,10 +35,12 @@
 #define GC_GRACE_SECONDS 600
 
 #define TEMP_FILE_WINDOW 30   /* seconds; see backup_forget_temp() */
+#define MOVE_PAIR_WAIT_MS 10  /* how long a lone MOVED_FROM waits for its MOVED_TO */
 
 typedef struct {
     uint32_t cookie;
     bool is_dir;
+    bool held;                /* already kept over from an earlier read() */
     char path[MAX_PATH_LEN];
 } pending_move_t;
 
@@ -414,6 +416,7 @@ static void handle_event(watcher_t *w, const struct inotify_event *ev,
         }
         pending[*npending].cookie = ev->cookie;
         pending[*npending].is_dir = is_dir;
+        pending[*npending].held = false;
         memcpy(pending[*npending].path, full, sizeof(full));
         (*npending)++;
     } else if (ev->mask & IN_MOVED_TO) {
@@ -531,11 +534,26 @@ int watcher_run(watcher_t *w, volatile sig_atomic_t *stop) {
             handle_event(w, ev, pending, &npending);
         }
 
-        /* MOVED_FROM without a matching MOVED_TO: the folder left the tree. */
-        for (size_t i = 0; i < npending; i++) {
-            if (pending[i].is_dir) unwatch_subtree(w, pending[i].path);
+        /* A rename's MOVED_FROM and MOVED_TO usually arrive in the same read(),
+         * but the kernel does not guarantee it (inotify(7)). If a new MOVED_FROM
+         * is still unmatched, wait briefly for more events and keep it for the
+         * next read() (once). What is still unmatched after that left the tree. */
+        bool hold = false;
+        for (size_t i = 0; i < npending && !hold; i++) hold = !pending[i].held;
+        if (hold) {
+            struct pollfd more = { .fd = w->inotify_fd, .events = POLLIN };
+            hold = poll(&more, 1, MOVE_PAIR_WAIT_MS) > 0;
         }
-        npending = 0;
+        size_t kept = 0;
+        for (size_t i = 0; i < npending; i++) {
+            if (hold && !pending[i].held) {
+                pending[i].held = true;
+                pending[kept++] = pending[i];
+            } else if (pending[i].is_dir) {
+                unwatch_subtree(w, pending[i].path);
+            }
+        }
+        npending = kept;
 
         if (w->nwatches == 0) {
             logger_log(w->logger, "STOPPED", w->roots[0], "no watched folder exists any more");

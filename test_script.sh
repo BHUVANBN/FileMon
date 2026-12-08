@@ -158,7 +158,7 @@ check "folder moved in is watched and backed up" wait_for versions_at_least "$WA
 echo "x" > "$WATCH/ignored.swp"; sleep 0.5
 check "--exclude pattern is ignored"     bash -c "! grep -q ignored.swp '$LOG'"
 ln -s "$WATCH" "$WATCH/loop_link"; echo "alive" > "$WATCH/after_link.txt"
-check "symlink loop does not hang FileMon" wait_for log_has "$WATCH/after_link.txt"
+check "symlink loop does not hang FileMon" wait_for versions_at_least "$WATCH/after_link.txt" 1
 
 # ==========================================================================
 info "Content-addressed, compressed, verified storage"
