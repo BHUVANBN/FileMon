@@ -413,7 +413,7 @@ the command line replace the config's `watch` list rather than adding to it.
 
 ## 13. Testing and quality tooling
 
-`test_script.sh` is an end-to-end suite of about 75 checks. It runs real `filemon`
+`test_script.sh` is an end-to-end suite of about 90 checks. It runs real `filemon`
 processes against real folders inside a temporary sandbox (`XDG_CONFIG_HOME`,
 `XDG_RUNTIME_DIR`, `FILEMON_BACKUP_DIR`, `FILEMON_LOG_DIR` all point into it). It covers
 every command, sub-folders, renames, moves, symlink loops, exclusions, de-duplication,

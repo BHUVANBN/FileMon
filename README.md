@@ -119,7 +119,7 @@ sudo pacman -S base-devel zlib
 git clone https://github.com/BHUVANBN/FileMon.git
 cd FileMon
 make                 # builds ./filemon
-make test            # optional: ~75 end-to-end checks, about 1 minute
+make test            # optional: ~90 end-to-end checks, about 1 minute
 sudo make install    # binary, man page (man filemon), example config and systemd units
 ```
 
