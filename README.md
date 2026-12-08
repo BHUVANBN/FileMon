@@ -30,10 +30,6 @@ It uses about 2–3 MB of memory and no CPU while nothing is changing.
 
 https://github.com/user-attachments/assets/00089a27-24ea-42b7-8fcf-535bf052c80a
 
-A narrated 5:21 walkthrough with captions. It covers what FileMon does and how it works,
-then shows real terminal output from building it, backing up and restoring files,
-and catching a simulated ransomware attack.
-
 [![CI](https://github.com/BHUVANBN/FileMon/actions/workflows/ci.yml/badge.svg)](https://github.com/BHUVANBN/FileMon/actions/workflows/ci.yml)
 
 ---
