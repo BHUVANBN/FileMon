@@ -26,6 +26,14 @@ Restored q3.txt~d72ce5636e9ae208~20261126T192730.762788Z
 FileMon is a single small C program (no services, no database, one library: zlib).
 It uses about 2–3 MB of memory and no CPU while nothing is changing.
 
+### Demo video
+
+https://github.com/user-attachments/assets/00089a27-24ea-42b7-8fcf-535bf052c80a
+
+A narrated 5:21 walkthrough with captions. It covers what FileMon does and how it works,
+then shows real terminal output from building it, backing up and restoring files,
+and catching a simulated ransomware attack.
+
 [![CI](https://github.com/BHUVANBN/FileMon/actions/workflows/ci.yml/badge.svg)](https://github.com/BHUVANBN/FileMon/actions/workflows/ci.yml)
 
 ---
