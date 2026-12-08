@@ -80,23 +80,70 @@ int make_absolute(const char *path, char *out, size_t out_len) {
         return copy_string(out, out_len, resolved);
     }
 
-    /* The file itself may not exist (e.g. it was deleted): resolve its parent. */
+    /* The path may not exist (a deleted file, or a whole deleted folder tree):
+     * resolve the deepest ancestor that exists and append the missing part.
+     * Missing components cannot be symlinks, so "." and ".." among them are
+     * handled lexically. */
     char tmp[MAX_PATH_LEN];
-    if (copy_string(tmp, sizeof(tmp), path) != 0) {
+    if (path[0] == '/') {
+        if (copy_string(tmp, sizeof(tmp), path) != 0) {
+            return -1;
+        }
+    } else {
+        char cwd[MAX_PATH_LEN];
+        if (getcwd(cwd, sizeof(cwd)) == NULL || path_join(tmp, sizeof(tmp), cwd, path) != 0) {
+            return -1;
+        }
+    }
+
+    char prefix[MAX_PATH_LEN];
+    const char *rest = NULL;
+    size_t cut = strlen(tmp);
+    for (;;) {
+        while (cut > 0 && tmp[cut - 1] != '/') {
+            cut--;
+        }
+        if (cut == 0) {
+            return -1;
+        }
+        size_t plen = (cut == 1) ? 1 : cut - 1;   /* keep "/" for the root */
+        memcpy(prefix, tmp, plen);
+        prefix[plen] = '\0';
+        if (realpath(prefix, resolved) != NULL) {
+            rest = tmp + cut;
+            break;
+        }
+        if (cut == 1) {
+            return -1;
+        }
+        cut--;
+    }
+
+    if (copy_string(out, out_len, resolved) != 0) {
         return -1;
     }
-    char *slash = strrchr(tmp, '/');
-    const char *base = path;
-    const char *parent = ".";
-    if (slash != NULL) {
-        *slash = '\0';
-        base = slash + 1;
-        parent = (slash == tmp) ? "/" : tmp;
-    }
-    if (*base == '\0' || realpath(parent, resolved) == NULL) {
+    char rest_copy[MAX_PATH_LEN];
+    if (copy_string(rest_copy, sizeof(rest_copy), rest) != 0) {
         return -1;
     }
-    return path_join(out, out_len, resolved, base);
+    char *save = NULL;
+    for (char *c = strtok_r(rest_copy, "/", &save); c != NULL; c = strtok_r(NULL, "/", &save)) {
+        if (strcmp(c, ".") == 0) {
+            continue;
+        }
+        if (strcmp(c, "..") == 0) {
+            char *slash = strrchr(out, '/');
+            if (slash != NULL) {
+                slash[slash == out ? 1 : 0] = '\0';
+            }
+            continue;
+        }
+        char joined[MAX_PATH_LEN];
+        if (path_join(joined, sizeof(joined), out, c) != 0 || copy_string(out, out_len, joined) != 0) {
+            return -1;
+        }
+    }
+    return 0;
 }
 
 int copy_string(char *out, size_t out_len, const char *in) {

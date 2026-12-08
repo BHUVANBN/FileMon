@@ -198,12 +198,18 @@ check "recover restores to the original location" \
 check "recover refuses to overwrite without --force" bash -c "! '$FILEMON' recover '$latest' >/dev/null 2>&1"
 check "recover --force overwrites"     quiet "$FILEMON" recover "$latest" --force
 check "recover --to <folder> works"    bash -c "'$FILEMON' recover '$latest' --to '$OUTSIDE' >/dev/null && test -f '$OUTSIDE/top.txt'"
+check "recover --to <new folder>/ creates the folder" \
+    bash -c "'$FILEMON' recover '$latest' --to '$OUTSIDE/new/sub/' >/dev/null && test -f '$OUTSIDE/new/sub/top.txt'"
 check "path traversal in a backup name is rejected" bash -c "! '$FILEMON' recover '../../etc/passwd' >/dev/null 2>&1"
 check "unknown backup name is rejected" bash -c "! '$FILEMON' recover 'x~0123456789abcdef~20260101T000000.000000Z' >/dev/null 2>&1"
 chmod 700 "$WATCH/existing_sub/deep.txt"; echo "deep v2" > "$WATCH/existing_sub/deep.txt"
 wait_for versions_at_least "$WATCH/existing_sub/deep.txt" 2
 deep=$(newest "$WATCH/existing_sub/deep.txt")
 rm -rf "$WATCH/existing_sub"; sleep 0.3
+check "list works for a file whose folder was deleted" \
+    bash -c "'$FILEMON' list '$WATCH/existing_sub/deep.txt' | grep -qF '$deep'"
+check "  ...also with '..' in the missing part" \
+    bash -c "'$FILEMON' list '$WATCH/existing_sub/gone/../deep.txt' | grep -qF '$deep'"
 check "recover recreates a deleted folder" bash -c "'$FILEMON' recover '$deep' >/dev/null && test -f '$WATCH/existing_sub/deep.txt'"
 check "recover keeps file permissions"  [ "$(stat -c %a "$WATCH/existing_sub/deep.txt")" = "700" ]
 

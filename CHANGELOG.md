@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Fixes:
+
+- **`filemon list <file>` failed when the file's folder was deleted too** (`Error: cannot
+  resolve ...`), for example after `rm -rf` of a whole folder. Only the file's direct
+  parent folder was looked up; now the deepest folder that still exists is used, so the
+  versions of files in a deleted folder tree can be listed again.
+- **`recover --to <folder>/`** failed when the folder did not exist yet. A destination
+  ending in `/` is now always a folder: it is created and the file is restored inside it.
+
 ## 3.0.1
 
 Fixes:

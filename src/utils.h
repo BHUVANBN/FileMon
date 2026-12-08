@@ -26,7 +26,7 @@ int path_join(char *out, size_t out_len, const char *dir, const char *name);
 int path_is_within(const char *path, const char *dir);
 
 /* Turn a possibly relative, possibly non-existent path into an absolute one.
- * Symlinks are resolved where the path (or its parent directory) exists. */
+ * Symlinks are resolved in the deepest part of the path that exists. */
 int make_absolute(const char *path, char *out, size_t out_len);
 
 /* Copy a NUL-terminated string, failing instead of truncating. */

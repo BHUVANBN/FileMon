@@ -545,7 +545,9 @@ backup_status_t backup_restore(const char *name, const char *dest, bool force,
         copy_string(target, sizeof(target), info.original_path);
     } else {
         if (make_absolute(dest, target, sizeof(target)) != 0) return BACKUP_ERROR;
-        if (is_directory(target)) {
+        size_t dlen = strlen(dest);
+        bool want_dir = dlen > 0 && dest[dlen - 1] == '/';   /* "--to newdir/" means a folder */
+        if (want_dir || is_directory(target)) {
             char joined[MAX_PATH_LEN];
             if (path_join(joined, sizeof(joined), target, strrchr(info.original_path, '/') + 1) != 0) {
                 return BACKUP_ERROR;
